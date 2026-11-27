@@ -9,7 +9,7 @@ diff --git a/bsd/dev/a05s_chipone_touch.h b/bsd/dev/a05s_chipone_touch.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/a05s_chipone_touch.h
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,707 @@
 +/*
 + * Samsung Galaxy A05s (SM-A057G) Chipone ICNL9922C TDDI touchscreen driver.
 + *
@@ -562,6 +562,71 @@ new file mode 100644
 +	return 0;
 +}
 +
++static int
++a05s_chipone_prog_read(uint32_t addr, uint8_t *out, unsigned rlen)
++{
++	if (rlen == 0u || rlen + 18u > sizeof(a05s_tp.tx_buf)) {
++		return EINVAL;
++	}
++	unsigned xlen = rlen + 18u;
++	memset(a05s_tp.tx_buf, 0, xlen);
++	memset(a05s_tp.rx_buf, 0, xlen);
++	a05s_tp.tx_buf[0] = 0x61u; /* CTS_DEV_PROGRAM_MODE_SPIADDR (0x60) | 0x01 */
++	a05s_tp.tx_buf[1] = (uint8_t)((addr >> 16) & 0xffu);
++	a05s_tp.tx_buf[2] = (uint8_t)((addr >> 8) & 0xffu);
++	a05s_tp.tx_buf[3] = (uint8_t)(addr & 0xffu);
++	a05s_tp.tx_buf[4] = (uint8_t)((rlen >> 16) & 0xffu);
++	a05s_tp.tx_buf[5] = (uint8_t)((rlen >> 8) & 0xffu);
++	a05s_tp.tx_buf[6] = (uint8_t)(rlen & 0xffu);
++	uint16_t crc = (uint16_t)(~a05s_cts_crc16(a05s_tp.tx_buf, 7u));
++	a05s_tp.tx_buf[7] = (uint8_t)((crc >> 8) & 0xffu);
++	a05s_tp.tx_buf[8] = (uint8_t)(crc & 0xffu);
++	int err = a05s_spi_xfer(a05s_tp.tx_buf, a05s_tp.rx_buf, xlen);
++	if (err) {
++		return err;
++	}
++	uint16_t rx_crc = (uint16_t)(((unsigned)a05s_tp.rx_buf[13u + rlen] << 8) |
++	    a05s_tp.rx_buf[14u + rlen]);
++	uint16_t ok_crc = (uint16_t)(~a05s_cts_crc16(a05s_tp.rx_buf + 13u, rlen));
++	if (rx_crc != ok_crc) {
++		return EIO;
++	}
++	memcpy(out, a05s_tp.rx_buf + 13u, rlen);
++	return 0;
++}
++
++static void
++a05s_chipone_probe_prog(void)
++{
++	static const uint8_t magic[4] = { 0xccu, 0x33u, 0x55u, 0x5au };
++	static const uint8_t drw[22] = {
++		0x60u, 0x07u, 0x80u, 0x34u, 0x00u, 0x00u, 0x04u, 0xddu, 0xe8u,
++		0x00u, 0x00u, 0x00u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u, 0xdfu, 0xfcu,
++		0x00u, 0x00u, 0x00u,
++	};
++	int err = a05s_spi_xfer(magic, NULL, (unsigned)sizeof(magic));
++	if (err) {
++		printf("A05S TOUCH: program-mode magic xfer err=%d\n", err);
++		return;
++	}
++	touch_wait(5);
++	(void)a05s_spi_xfer(drw, a05s_tp.rx_buf, (unsigned)sizeof(drw));
++	uint8_t hwbuf[4] = { 0 }, bmode = 0xffu;
++	err = a05s_chipone_prog_read(0x070000u, hwbuf, (unsigned)sizeof(hwbuf));
++	if (err) {
++		printf("A05S TOUCH: prog-mode HWID read err=%d rx[10..18]=%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    err, a05s_tp.rx_buf[10], a05s_tp.rx_buf[11], a05s_tp.rx_buf[12],
++		    a05s_tp.rx_buf[13], a05s_tp.rx_buf[14], a05s_tp.rx_buf[15],
++		    a05s_tp.rx_buf[16], a05s_tp.rx_buf[17], a05s_tp.rx_buf[18]);
++		return;
++	}
++	(void)a05s_chipone_prog_read(0x070011u, &bmode, 1u);
++	uint32_t hwid = ((uint32_t)hwbuf[0] | ((uint32_t)hwbuf[1] << 8) |
++	    ((uint32_t)hwbuf[2] << 16) | ((uint32_t)hwbuf[3] << 24)) & 0xfffffff0u;
++	printf("A05S TOUCH: prog-mode HWID=%#x boot_mode=%#x%s\n", hwid, (unsigned)bmode,
++	    hwid == 0x99c220u ? " (ICNL9922C CONFIRMED in BootROM; needs SRAM FW)" : "");
++}
++
 +static void
 +a05s_chipone_run(void)
 +{
@@ -587,9 +652,10 @@ new file mode 100644
 +		err = a05s_tcs_read(CTS_CMD_FW_ID, idbuf, sizeof(idbuf));
 +	}
 +	if (err) {
-+		printf("A05S TOUCH: FW_ID probe failed err=%d raw=%02x %02x %02x %02x %02x %02x %02x %02x %02x; stopping\n",
++		printf("A05S TOUCH: FW_ID probe failed err=%d raw=%02x %02x %02x %02x %02x %02x %02x %02x %02x; checking BootROM\n",
 +		    err, a05s_tp.rx_buf[0], a05s_tp.rx_buf[1], a05s_tp.rx_buf[2], a05s_tp.rx_buf[3],
 +		    a05s_tp.rx_buf[4], a05s_tp.rx_buf[5], a05s_tp.rx_buf[6], a05s_tp.rx_buf[7], a05s_tp.rx_buf[8]);
++		a05s_chipone_probe_prog();
 +		return;
 +	}
 +	uint16_t fwid = a05s_le16(idbuf);
@@ -653,7 +719,7 @@ new file mode 100644
 +#endif /* _A05S_CHIPONE_TOUCH_H_ */
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -1069,6 +1069,7 @@
+@@ -1259,6 +1259,7 @@
  }
  
  #include "spes_gpu_backend.h"
@@ -661,7 +727,7 @@ new file mode 100644
  
  static void
  spes_glink_rpm_probe(void)
-@@ -2449,7 +2450,14 @@
+@@ -2664,7 +2665,14 @@
  		}
  		spes_gpu_power_probe();
  		spes_glink_rpm_probe();

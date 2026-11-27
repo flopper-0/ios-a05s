@@ -5,7 +5,10 @@ Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on 
   (0x82000000..0x8E000000) below 0x90000000 so 4 GB SM-A057G can give XNU 2.75 GiB
   (0x90000000..0x140000000) with zero overlap.
 - Updates SpesModem carve-out validation to 0x49F00000+0x7500000 (default partition
-  "apnhlos") and SpesAudio ADSP carve-out size to 0x01e00000.
+  "apnhlos"), SpesAudio ADSP carve-out size to 0x01e00000, and Adreno 610 ZAP
+  staging region to A05s gpu_region 0x55615000 (0x2000) with a read-only FAT16/FAT32
+  loader that reads Samsung's signed image/a610_zap.{mdt,b02} directly from apnhlos
+  (falling back to sweet_zap.h if absent).
 - Decouples Adreno 610 GPU bring-up (spesgpu=1 / spesgpuprobe=1 / spesrpmprobe=1)
   from FocalTech SE2 I2C touch so A05s never touches GPIO 6/7 (battery fuel gauge bus)
   or GPIO 98.
@@ -198,7 +201,204 @@ Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on 
  
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -88,7 +88,7 @@
+@@ -31,6 +31,196 @@
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++
++/* Read-only FAT16/FAT32 loader for A05s Samsung-signed image/a610_zap.{mdt,b02} on apnhlos. */
++static uint8_t a05s_zap_b02_buf[0x2000];
++
++struct a05s_fat_fs {
++	const char *part;
++	uint64_t base, fat_off, root_off, data_off;
++	uint32_t bps, spc, root_ents, clus_bytes, root_clus;
++	bool fat32;
++};
++
++static inline uint16_t
++a05s_fat_le16(const uint8_t *p)
++{
++	return (uint16_t)((unsigned)p[0] | ((unsigned)p[1] << 8));
++}
++
++static inline uint32_t
++a05s_fat_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static bool
++a05s_fat_name_eq(const uint8_t *ent, const char *want11)
++{
++	for (unsigned i = 0; i < 11u; ++i) {
++		uint8_t c = ent[i];
++		if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 'a' + 'A');
++		if (c != (uint8_t)want11[i]) return false;
++	}
++	return true;
++}
++
++static bool
++a05s_fat_mount(const char *part, struct a05s_fat_fs *fs)
++{
++	uint8_t sec[512];
++	if (sweet_ufs_read_part(part, 0, sec, sizeof(sec)) != 0) return false;
++	uint64_t base = 0;
++	if (sec[0] != 0xebu && sec[0] != 0xe9u && sec[510] == 0x55u && sec[511] == 0xaau) {
++		uint32_t lba = a05s_fat_le32(sec + 0x1c6);
++		if (lba != 0u) {
++			base = (uint64_t)lba * 512u;
++			if (sweet_ufs_read_part(part, base, sec, sizeof(sec)) != 0) return false;
++		}
++	}
++	uint32_t bps = a05s_fat_le16(sec + 0x0b);
++	uint32_t spc = sec[0x0d];
++	uint32_t rsvd = a05s_fat_le16(sec + 0x0e);
++	uint32_t nfats = sec[0x10];
++	uint32_t root_ents = a05s_fat_le16(sec + 0x11);
++	uint32_t tot = a05s_fat_le16(sec + 0x13);
++	if (tot == 0u) tot = a05s_fat_le32(sec + 0x20);
++	uint32_t fatsz16 = a05s_fat_le16(sec + 0x16);
++	uint32_t fatsz = fatsz16 ? fatsz16 : a05s_fat_le32(sec + 0x24);
++	if (bps < 512u || bps > 4096u || (bps & (bps - 1u)) != 0u ||
++	    spc == 0u || (spc & (spc - 1u)) != 0u || nfats == 0u || fatsz == 0u || tot == 0u) {
++		return false;
++	}
++	uint32_t root_secs = ((root_ents * 32u) + (bps - 1u)) / bps;
++	uint32_t data_sec = rsvd + nfats * fatsz + root_secs;
++	if (tot <= data_sec) return false;
++	uint32_t clus_cnt = (tot - data_sec) / spc;
++	fs->part = part;
++	fs->base = base;
++	fs->bps = bps;
++	fs->spc = spc;
++	fs->clus_bytes = bps * spc;
++	fs->root_ents = root_ents;
++	fs->fat32 = (fatsz16 == 0u && root_ents == 0u) || (clus_cnt >= 65525u);
++	fs->fat_off = base + (uint64_t)rsvd * bps;
++	fs->root_off = base + (uint64_t)(rsvd + nfats * fatsz) * bps;
++	fs->data_off = base + (uint64_t)data_sec * bps;
++	fs->root_clus = fs->fat32 ? a05s_fat_le32(sec + 0x2c) : 0u;
++	if (fs->fat32 && fs->root_clus < 2u) return false;
++	return true;
++}
++
++static uint32_t
++a05s_fat_next(const struct a05s_fat_fs *fs, uint32_t clus)
++{
++	uint8_t b[4];
++	if (fs->fat32) {
++		if (sweet_ufs_read_part(fs->part, fs->fat_off + (uint64_t)clus * 4u, b, 4u) != 0) return 0u;
++		uint32_t v = a05s_fat_le32(b) & 0x0fffffffu;
++		return (v >= 2u && v < 0x0ffffff8u) ? v : 0u;
++	}
++	if (sweet_ufs_read_part(fs->part, fs->fat_off + (uint64_t)clus * 2u, b, 2u) != 0) return 0u;
++	uint32_t v = a05s_fat_le16(b);
++	return (v >= 2u && v < 0xfff8u) ? v : 0u;
++}
++
++static bool
++a05s_fat_find(const struct a05s_fat_fs *fs, uint32_t dir_clus, const char *name11,
++    bool want_dir, uint32_t *out_clus, uint32_t *out_size)
++{
++	uint8_t buf[512];
++	if (dir_clus == 0u) {
++		uint64_t total = (uint64_t)fs->root_ents * 32u;
++		for (uint64_t off = 0; off < total; off += sizeof(buf)) {
++			uint64_t rem = total - off;
++			uint32_t take = rem < sizeof(buf) ? (uint32_t)rem : (uint32_t)sizeof(buf);
++			if (sweet_ufs_read_part(fs->part, fs->root_off + off, buf, take) != 0) return false;
++			for (uint32_t p = 0; p + 32u <= take; p += 32u) {
++				const uint8_t *e = buf + p;
++				if (e[0] == 0x00u) return false;
++				if (e[0] == 0xe5u || (e[11] & 0x0fu) == 0x0fu || (e[11] & 0x08u)) continue;
++				bool is_dir = (e[11] & 0x10u) != 0u;
++				if (is_dir != want_dir || !a05s_fat_name_eq(e, name11)) continue;
++				uint32_t c = a05s_fat_le16(e + 26);
++				if (fs->fat32) c |= (uint32_t)a05s_fat_le16(e + 20) << 16;
++				*out_clus = c;
++				*out_size = a05s_fat_le32(e + 28);
++				return true;
++			}
++		}
++		return false;
++	}
++	for (unsigned hops = 0; dir_clus >= 2u && hops < 128u; ++hops, dir_clus = a05s_fat_next(fs, dir_clus)) {
++		uint64_t cbase = fs->data_off + (uint64_t)(dir_clus - 2u) * fs->clus_bytes;
++		for (uint32_t off = 0; off < fs->clus_bytes; off += (uint32_t)sizeof(buf)) {
++			uint32_t rem = fs->clus_bytes - off;
++			uint32_t take = rem < sizeof(buf) ? rem : (uint32_t)sizeof(buf);
++			if (sweet_ufs_read_part(fs->part, cbase + off, buf, take) != 0) return false;
++			for (uint32_t p = 0; p + 32u <= take; p += 32u) {
++				const uint8_t *e = buf + p;
++				if (e[0] == 0x00u) return false;
++				if (e[0] == 0xe5u || (e[11] & 0x0fu) == 0x0fu || (e[11] & 0x08u)) continue;
++				bool is_dir = (e[11] & 0x10u) != 0u;
++				if (is_dir != want_dir || !a05s_fat_name_eq(e, name11)) continue;
++				uint32_t c = a05s_fat_le16(e + 26);
++				if (fs->fat32) c |= (uint32_t)a05s_fat_le16(e + 20) << 16;
++				*out_clus = c;
++				*out_size = a05s_fat_le32(e + 28);
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static bool
++a05s_fat_read_file(const struct a05s_fat_fs *fs, uint32_t dir_clus, const char *name11,
++    uint8_t *dst, uint32_t max_len, uint32_t *out_len)
++{
++	uint32_t clus = 0, sz = 0;
++	if (!a05s_fat_find(fs, dir_clus, name11, false, &clus, &sz)) return false;
++	if (sz == 0u || sz > max_len || clus < 2u) return false;
++	uint32_t done = 0;
++	for (unsigned hops = 0; done < sz && clus >= 2u && hops < 64u; ++hops) {
++		uint32_t rem = sz - done;
++		uint32_t take = rem < fs->clus_bytes ? rem : fs->clus_bytes;
++		uint64_t off = fs->data_off + (uint64_t)(clus - 2u) * fs->clus_bytes;
++		if (sweet_ufs_read_part(fs->part, off, dst + done, take) != 0) return false;
++		done += take;
++		if (done < sz) clus = a05s_fat_next(fs, clus);
++	}
++	if (done != sz) return false;
++	*out_len = sz;
++	return true;
++}
++
++static bool
++a05s_load_zap_from_ufs(uint8_t *mdt_buf, uint32_t mdt_max, uint32_t *mdt_len,
++    uint8_t *b02_buf, uint32_t b02_max, uint32_t *b02_len, const char **used_part)
++{
++	static const char *parts[] = { "apnhlos", "modem" };
++	for (unsigned pi = 0; pi < sizeof(parts) / sizeof(parts[0]); ++pi) {
++		struct a05s_fat_fs fs;
++		if (!a05s_fat_mount(parts[pi], &fs)) continue;
++		uint32_t root = fs.fat32 ? fs.root_clus : 0u;
++		uint32_t img_clus = root, dummy = 0;
++		if (!a05s_fat_find(&fs, root, "IMAGE      ", true, &img_clus, &dummy)) {
++			img_clus = root;
++		}
++		uint32_t ml = 0, bl = 0;
++		if (a05s_fat_read_file(&fs, img_clus, "A610_ZAPMDT", mdt_buf, mdt_max, &ml) &&
++		    a05s_fat_read_file(&fs, img_clus, "A610_ZAPB02", b02_buf, b02_max, &bl) &&
++		    ml >= 64u && a05s_fat_le32(mdt_buf) == 0x464c457fu) {
++			*mdt_len = ml;
++			*b02_len = bl;
++			*used_part = parts[pi];
++			return true;
++		}
++	}
++	return false;
++}
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_SE_PA      0x04a88000u /* QUP0 SE2 */
+@@ -88,7 +278,7 @@
  
  static struct {
  	vm_offset_t se, gcc, west, east;
@@ -207,7 +407,94 @@ Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on 
  	bool started, dead, probing;
  	int kind, irq_hint;
  	uint32_t irq_status, irq_last, active;
-@@ -2434,6 +2434,24 @@
+@@ -2124,38 +2314,63 @@
+ 	}
+ 	/* Continue the live ring from the last submitted tail; never rewind it. */
+ 	w = w2;
+-	/* Allocate contiguous buffer for ZAP MDT metadata (8 KiB) */
++	/* Allocate contiguous buffer for ZAP MDT metadata (16 KiB on A05s, 8 KiB on spes) */
++	uint32_t mdt_alloc = st.a05s ? 16384u : 8192u;
+ 	vm_offset_t mdt_va = 0;
+-	if (kmem_alloc_contig(kernel_map, &mdt_va, 8192, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &mdt_va, mdt_alloc, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SPES GPU: kmem_alloc_contig for ZAP MDT failed\n");
+ 		return;
+ 	}
+ 	uint64_t mdt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)mdt_va));
+-	volatile uint32_t *mdt_dst = (volatile uint32_t *)mdt_va;
+-	for (unsigned mi = 0; mi < sizeof(a610_zap_mdt) / sizeof(uint32_t); mi++) {
+-		mdt_dst[mi] = a610_zap_mdt[mi];
+-	}
+-	to_memory(mdt_va, sizeof(a610_zap_mdt));
+-	printf("SPES GPU: 25a. ZAP MDT (%lu bytes) at pa=%#llx va=%#lx\n",
+-	    sizeof(a610_zap_mdt), mdt_pa, (unsigned long)mdt_va);
+-
+-	/* Map ZAP firmware staging DMA area (0x56615000) */
+-	vm_offset_t dma_va = ml_io_map(0x56615000u, 0x2000u);
++
++	/* Map ZAP firmware staging DMA area (spes: 0x56615000, a05s: 0x55615000) */
++	uint64_t zap_pa = st.a05s ? 0x55615000u : 0x56615000u;
++	uint64_t zap_size = 0x2000u;
++	vm_offset_t dma_va = ml_io_map((vm_offset_t)zap_pa, (vm_size_t)zap_size);
+ 	if (!dma_va) {
+-		printf("SPES GPU: ml_io_map(0x56615000) failed\n");
+-		return;
+-	}
+-
+-	uint64_t zap_pa = 0x56615000u;
+-	uint64_t zap_size = 0x2000u;
++		printf("SPES GPU: ml_io_map(%#llx) failed\n", zap_pa);
++		return;
++	}
++
++	uint32_t mdt_len = (uint32_t)sizeof(a610_zap_mdt);
++	uint32_t b02_len = (uint32_t)sizeof(a610_zap_b02);
+ 	volatile uint32_t *zap_dst = (volatile uint32_t *)dma_va;
+-	for (unsigned zi = 0; zi < sizeof(a610_zap_b02) / sizeof(uint32_t); zi++) {
+-		zap_dst[zi] = a610_zap_b02[zi];
+-	}
++	const char *zap_part = NULL;
++	bool ufs_zap = false;
++	if (st.a05s) {
++		memset(a05s_zap_b02_buf, 0, sizeof(a05s_zap_b02_buf));
++		ufs_zap = a05s_load_zap_from_ufs((uint8_t *)mdt_va, mdt_alloc, &mdt_len,
++		    a05s_zap_b02_buf, (uint32_t)sizeof(a05s_zap_b02_buf), &b02_len, &zap_part);
++	}
++	if (ufs_zap) {
++		to_memory(mdt_va, mdt_len);
++		for (unsigned zi = 0; zi < (unsigned)(zap_size / sizeof(uint32_t)); zi++) {
++			zap_dst[zi] = 0u;
++		}
++		for (unsigned zi = 0; zi < (b02_len + 3u) / 4u; zi++) {
++			zap_dst[zi] = a05s_fat_le32(a05s_zap_b02_buf + zi * 4u);
++		}
++		printf("SPES GPU: A05s ZAP loaded from %s (mdt=%u b02=%u magic=%#x)\n",
++		    zap_part, mdt_len, b02_len, a05s_fat_le32((const uint8_t *)mdt_va));
++	} else {
++		volatile uint32_t *mdt_dst = (volatile uint32_t *)mdt_va;
++		for (unsigned mi = 0; mi < sizeof(a610_zap_mdt) / sizeof(uint32_t); mi++) {
++			mdt_dst[mi] = a610_zap_mdt[mi];
++		}
++		to_memory(mdt_va, sizeof(a610_zap_mdt));
++		for (unsigned zi = 0; zi < sizeof(a610_zap_b02) / sizeof(uint32_t); zi++) {
++			zap_dst[zi] = a610_zap_b02[zi];
++		}
++		if (st.a05s) {
++			printf("SPES GPU: A05s ZAP not found on UFS; using built-in sweet_zap.h\n");
++		}
++	}
++	printf("SPES GPU: 25a. ZAP MDT (%u bytes) at pa=%#llx va=%#lx\n",
++	    mdt_len, mdt_pa, (unsigned long)mdt_va);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	printf("SPES GPU: 25b. ZAP b02 (%lu bytes) at pa=%#llx va=%#lx\n",
+-	    sizeof(a610_zap_b02), zap_pa, (unsigned long)dma_va);
++	printf("SPES GPU: 25b. ZAP b02 (%u bytes) at pa=%#llx va=%#lx\n",
++	    b02_len, zap_pa, (unsigned long)dma_va);
+ 
+ 	/* SCM PIL_INIT_IMAGE (cmd 0x01, arginfo = 0x82) */
+ 	uint64_t pil_res = 0;
+@@ -2434,6 +2649,24 @@
  	touch_wait(delay_s * 1000u);
  	if (st.spes && st.diag == 3) spes_rpm_inspect();
  	st.stage = "map";
@@ -232,7 +519,7 @@ Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on 
  	printf("SWEET TOUCH: mapping GCC/TLMM/SE2\n");
  	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x80000);
  	st.west = ml_io_map(TOUCH_WEST_PA, 0x58000);
-@@ -2589,9 +2607,21 @@
+@@ -2589,9 +2822,21 @@
  	}
  	DTEntry platform;
  	st.spes = SecureDTLookupEntry(NULL, "/spes-platform", &platform) == kSuccess;
@@ -255,7 +542,7 @@ Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on 
  	st.irq_hint = 1; /* topaz: read on IRQ GPIO80 low, while touching, else every 100 ms */
  	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
  	(void)PE_parse_boot_argn("sweettouchdiag", &st.diag, sizeof(st.diag));
-@@ -2613,12 +2643,15 @@
+@@ -2613,12 +2858,15 @@
  spes_touch_probe(void)
  {
  	DTEntry platform;
