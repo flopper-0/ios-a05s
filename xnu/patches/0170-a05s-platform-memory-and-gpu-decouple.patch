@@ -1,0 +1,276 @@
+Samsung Galaxy A05s (SM-A057G) platform memory layout and GPU decoupling.
+
+Gated cleanly on /a05s-platform in the Apple Device Tree (no behavior change on spes):
+- Moves the 16 MiB modem/ADSP DMA pool (0x80000000) and 192 MiB direct-scanout pool
+  (0x82000000..0x8E000000) below 0x90000000 so 4 GB SM-A057G can give XNU 2.75 GiB
+  (0x90000000..0x140000000) with zero overlap.
+- Updates SpesModem carve-out validation to 0x49F00000+0x7500000 (default partition
+  "apnhlos") and SpesAudio ADSP carve-out size to 0x01e00000.
+- Decouples Adreno 610 GPU bring-up (spesgpu=1 / spesgpuprobe=1 / spesrpmprobe=1)
+  from FocalTech SE2 I2C touch so A05s never touches GPIO 6/7 (battery fuel gauge bus)
+  or GPIO 98.
+- Adds opt-in RAM-root probe hooks (a05sgpuprobe=1, a05stouchprobe=1, a05skeysprobe=1).
+
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -941,6 +941,16 @@
+ 	}
+ }
+ 
++/* Platform check for Samsung Galaxy A05s (SM-A057G, /a05s-platform ADT node). */
++bool a05s_is_platform(void);
++
++bool
++a05s_is_platform(void)
++{
++	DTEntry platform;
++	return SecureDTLookupEntry(NULL, "/a05s-platform", &platform) == kSuccess;
++}
++
+ /* Called before RAM-backed init; never mounts or writes the Android volume. */
+ void spes_ufs_probe(void);
+ 
+@@ -964,6 +974,13 @@
+ 	printf("SPES UFS PROBE: starting, disk writes blocked\n");
+ 	int error = sweet_ufs_init();
+ 	printf("SPES UFS PROBE: result=%d; continuing RAM init\n", error);
++	int keys_probe = 0, keys = 0;
++	(void)PE_parse_boot_argn("a05skeysprobe", &keys_probe, sizeof(keys_probe));
++	(void)PE_parse_boot_argn("sweetkeys", &keys, sizeof(keys));
++	if (keys_probe == 1 && keys == 1 && a05s_is_platform()) {
++		printf("A05S KEYS PROBE: starting read-only PM6125 SPMI key observer\n");
++		sweet_keys_init();
++	}
+ }
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -76,9 +76,13 @@
+  * Slots 0..10 hold screen-sized surfaces, slot 11 the framebuffer's black frame.
+  */
+ #define SWEET_SCANOUT_BASE      0x90000000ull
++#define A05S_SCANOUT_BASE       0x82000000ull   /* 4 GB A05s: 0x82000000..0x8E000000 below XNU 0x90000000 */
+ #define SWEET_SCANOUT_SLOT      0x01000000ull   /* 16 MB, a 1125x2436 BGRA surface fits */
+ #define SWEET_SCANOUT_SLOTS     12
+ #define SWEET_SCANOUT_BLACK     11
++
++/* Platform-aware scanout pool base (0x82000000 on A05s, 0x90000000 on spes). */
++uint64_t sweet_scanout_base(void);
+ 
+ /* Screen size (logical) whose BGRA surfaces get contiguous memory for direct scanout; 0 = off. */
+ void sweet_scanout_set_geometry(uint32_t width, uint32_t height);
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -41,6 +41,8 @@
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
+ 
++extern "C" bool a05s_is_platform(void);
++
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
+@@ -166,6 +168,16 @@
+ 	IOLockLock(sweet_surface_lock);
+ 	sweet_scanout_used &= ~(1u << slot);
+ 	IOLockUnlock(sweet_surface_lock);
++}
++
++uint64_t
++sweet_scanout_base(void)
++{
++	static uint64_t cached;
++	if (cached == 0) {
++		cached = a05s_is_platform() ? A05S_SCANOUT_BASE : SWEET_SCANOUT_BASE;
++	}
++	return cached;
+ }
+ 
+ void
+@@ -932,7 +944,7 @@
+ 		int slot = (sweet_scanout_eligible(s) && s->allocSize <= SWEET_SCANOUT_SLOT) ? sweet_scanout_slot_take() : -1;
+ 		IOMemoryDescriptor *scan = NULL;
+ 		if (slot >= 0) {
+-			uint64_t pa = SWEET_SCANOUT_BASE + (uint64_t)slot * SWEET_SCANOUT_SLOT;
++			uint64_t pa = sweet_scanout_base() + (uint64_t)slot * SWEET_SCANOUT_SLOT;
+ 			scan = IOMemoryDescriptor::withPhysicalAddress(pa, s->allocSize, kIODirectionInOut);
+ 			if (scan == NULL) {
+ 				sweet_scanout_slot_give(slot);
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -323,7 +323,7 @@
+ 			 * Display off used to blacken panel memory with the processor while the pipe scanned
+ 			 * it: the dark visibly crept down the screen. A ready black frame is shown instead.
+ 			 */
+-			uint64_t black = SWEET_SCANOUT_BASE + (uint64_t)SWEET_SCANOUT_BLACK * SWEET_SCANOUT_SLOT;
++			uint64_t black = sweet_scanout_base() + (uint64_t)SWEET_SCANOUT_BLACK * SWEET_SCANOUT_SLOT;
+ 			IOMemoryDescriptor *md = (uint64_t)fRowBytes * fHeight <= SWEET_SCANOUT_SLOT ?
+ 			    IOMemoryDescriptor::withPhysicalAddress(black, (uint64_t)fRowBytes * fHeight, kIODirectionInOut) : NULL;
+ 			fBlack = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+--- a/iokit/Kernel/arm/SpesModem.cpp
++++ b/iokit/Kernel/arm/SpesModem.cpp
+@@ -25,6 +25,7 @@
+ #include <sys/errno.h>
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" bool a05s_is_platform(void);
+ 
+ #define LOG(fmt, ...)       IOLog("SpesModem: " fmt "\n", ##__VA_ARGS__)
+ 
+@@ -45,7 +46,14 @@
+ 
+ /* middle DDR bank, RAM the kernel does not manage; below 0xF0000000 for TZ/the modem */
+ #define MODEM_POOL_BASE     0xE0000000ull
++#define A05S_MODEM_POOL     0x80000000ull       /* 4 GB A05s: 0x80000000..0x81000000 below scanout & XNU */
+ #define MODEM_POOL_SIZE     0x01000000ull       /* 16 MB: metadata, SCM args, rmtfs, CE rings, WMI memory */
++
++static uint64_t
++modem_pool_base(void)
++{
++	return a05s_is_platform() ? A05S_MODEM_POOL : MODEM_POOL_BASE;
++}
+ 
+ #define SMEM_PA             0x46000000ull
+ #define SMEM_SIZE           0x00200000u
+@@ -118,7 +126,7 @@
+ 		}
+ 		return NULL;
+ 	}
+-	*pa = MODEM_POOL_BASE + pool_used;
++	*pa = modem_pool_base() + pool_used;
+ 	void *va = pool + pool_used;
+ 	pool_used += size;
+ 	if (soc_lock != NULL) {
+@@ -6122,8 +6130,10 @@
+ 			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
+ 		}
+ 		LOG("phdrs=%u hash=%u region %08x..%08x relocate=%u", eh->e_phnum, hash, min_a, max_a, relocate);
+-		if (hash == ~0u || min_a < 0x4AB00000u || max_a > 0x4AB00000u + 0x6900000u) {
+-			LOG("unexpected layout (carveout is 0x4ab00000+0x6900000)");
++		uint32_t carve_pa = a05s_is_platform() ? 0x49F00000u : 0x4AB00000u;
++		uint32_t carve_sz = a05s_is_platform() ? 0x07500000u : 0x06900000u;
++		if (hash == ~0u || min_a < carve_pa || max_a > carve_pa + carve_sz) {
++			LOG("unexpected layout (carveout is %#x+%#x)", carve_pa, carve_sz);
+ 			goto out;
+ 		}
+ 
+@@ -6239,6 +6249,9 @@
+ 	}
+ 	state = -1;
+ 	soc_lock = IOLockAlloc();
++	if (a05s_is_platform()) {
++		strlcpy(fw_part, "apnhlos", sizeof(fw_part));
++	}
+ 	(void)PE_parse_boot_argn("modem_part", fw_part, sizeof(fw_part));
+ 	/* sweet_ufs comes up with the root device; neither DSP is needed before that */
+ 	uint8_t probe[16];
+@@ -6255,7 +6268,7 @@
+ 		return false;
+ 	}
+ 	smem_map = map_phys(SMEM_PA, SMEM_SIZE, true);
+-	pool_map = map_phys(MODEM_POOL_BASE, MODEM_POOL_SIZE, true);
++	pool_map = map_phys(modem_pool_base(), MODEM_POOL_SIZE, true);
+ 	apcs = (volatile uint8_t *)ml_io_map(APCS_PA, 0x1000);
+ 	tcsr_mutex = (volatile uint8_t *)ml_io_map(TCSR_MUTEX_PA, 0x4000);
+ 	if (smem_map == NULL || pool_map == NULL || apcs == NULL || tcsr_mutex == NULL || soc_lock == NULL) {
+--- a/iokit/Kernel/arm/SpesAudio.cpp
++++ b/iokit/Kernel/arm/SpesAudio.cpp
+@@ -39,6 +39,7 @@
+ extern "C" int      spes_rpm_kvp(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool     spes_smmu_identity(uint32_t sid, uint32_t mask, const char *name);
++extern "C" bool     a05s_is_platform(void);
+ 
+ #define ADSP_PID            2                   /* SMEM host / SMP2P / GLINK remote pid */
+ #define ADSP_PAS_ID         1
+@@ -213,8 +214,9 @@
+ 		}
+ 		LOG("phdrs=%u hash=%u region %08x..%08x relocate=%u", eh->e_phnum, hash_idx, min_addr, max_addr, relocate);
+ 		/* never write outside the DT carveout */
+-		if (hash_idx == 0xFFFFFFFFu || min_addr < ADSP_CARVE_PA || max_addr > ADSP_CARVE_PA + ADSP_CARVE_SIZE) {
+-			LOG("no hash segment, or segments outside the carveout %08x+%x", ADSP_CARVE_PA, ADSP_CARVE_SIZE);
++		uint32_t carve_sz = a05s_is_platform() ? 0x01e00000u : ADSP_CARVE_SIZE;
++		if (hash_idx == 0xFFFFFFFFu || min_addr < ADSP_CARVE_PA || max_addr > ADSP_CARVE_PA + carve_sz) {
++			LOG("no hash segment, or segments outside the carveout %08x+%x", ADSP_CARVE_PA, carve_sz);
+ 			goto out;
+ 		}
+ 
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -88,7 +88,7 @@
+ 
+ static struct {
+ 	vm_offset_t se, gcc, west, east;
+-	bool spes;
++	bool spes, a05s;
+ 	bool started, dead, probing;
+ 	int kind, irq_hint;
+ 	uint32_t irq_status, irq_last, active;
+@@ -2434,6 +2434,24 @@
+ 	touch_wait(delay_s * 1000u);
+ 	if (st.spes && st.diag == 3) spes_rpm_inspect();
+ 	st.stage = "map";
++	if (st.a05s) {
++		/*
++		 * Samsung Galaxy A05s (SM-A057G): QUP0 SE2 (GPIO 6/7) is the battery fuel
++		 * gauge bus and GPIO 98 is unrelated. Never map or touch SE2 or SOUTH/EAST.
++		 * Run the Adreno 610 GPU bring-up cleanly decoupled from FocalTech I2C.
++		 */
++		printf("A05S WORKER: mapping GCC + TLMM WEST only (SE2/GPIO98 blocked)\n");
++		st.gcc = ml_io_map(TOUCH_GCC_PA, 0x80000);
++		st.west = ml_io_map(TOUCH_WEST_PA, 0x58000);
++		if (!st.gcc || !st.west) {
++			printf("A05S WORKER: MMIO mapping failed\n");
++			goto out;
++		}
++		spes_gpu_power_probe();
++		spes_glink_rpm_probe();
++		printf("A05S WORKER: GPU stage complete; FocalTech SE2 safely skipped\n");
++		goto out;
++	}
+ 	printf("SWEET TOUCH: mapping GCC/TLMM/SE2\n");
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x80000);
+ 	st.west = ml_io_map(TOUCH_WEST_PA, 0x58000);
+@@ -2589,9 +2607,21 @@
+ 	}
+ 	DTEntry platform;
+ 	st.spes = SecureDTLookupEntry(NULL, "/spes-platform", &platform) == kSuccess;
+-	if (st.spes) enabled = 0; /* opt in after initial boot diagnostics */
++	st.a05s = SecureDTLookupEntry(NULL, "/a05s-platform", &platform) == kSuccess;
++	if (st.a05s) st.spes = true; /* A05s shares SM6225 GPU/RPM probes; SE2/GPIO98 blocked below */
++	if (st.spes || st.a05s) enabled = 0; /* opt in after initial boot diagnostics */
+ 	st.started = true;
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
++	if (st.a05s) {
++		int gpu = 0, gpuprobe = 0, rpmprobe = 0, a05stouch = 0;
++		(void)PE_parse_boot_argn("spesgpu", &gpu, sizeof(gpu));
++		(void)PE_parse_boot_argn("spesgpuprobe", &gpuprobe, sizeof(gpuprobe));
++		(void)PE_parse_boot_argn("spesrpmprobe", &rpmprobe, sizeof(rpmprobe));
++		(void)PE_parse_boot_argn("a05stouch", &a05stouch, sizeof(a05stouch));
++		if (gpu == 1 || gpuprobe == 1 || rpmprobe == 1 || a05stouch == 1) {
++			enabled = 1;
++		}
++	}
+ 	st.irq_hint = 1; /* topaz: read on IRQ GPIO80 low, while touching, else every 100 ms */
+ 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
+ 	(void)PE_parse_boot_argn("sweettouchdiag", &st.diag, sizeof(st.diag));
+@@ -2613,12 +2643,15 @@
+ spes_touch_probe(void)
+ {
+ 	DTEntry platform;
+-	int enabled = 0;
++	int enabled = 0, a05sgpu = 0, a05stouch = 0;
+ 	char root[32] = { 0 };
+ 	(void)PE_parse_boot_argn("spestouchprobe", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("a05sgpuprobe", &a05sgpu, sizeof(a05sgpu));
++	(void)PE_parse_boot_argn("a05stouchprobe", &a05stouch, sizeof(a05stouch));
+ 	(void)PE_parse_boot_argn("rd", root, sizeof(root));
+-	if (enabled == 1 && strcmp(root, "md0") == 0 &&
+-	    SecureDTLookupEntry(NULL, "/spes-platform", &platform) == kSuccess) {
++	if ((enabled == 1 || a05sgpu == 1 || a05stouch == 1) && strcmp(root, "md0") == 0 &&
++	    (SecureDTLookupEntry(NULL, "/spes-platform", &platform) == kSuccess ||
++	     SecureDTLookupEntry(NULL, "/a05s-platform", &platform) == kSuccess)) {
+ 		sweet_touch_init();
+ 	}
+ }

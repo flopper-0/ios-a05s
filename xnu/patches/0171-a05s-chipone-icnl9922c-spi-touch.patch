@@ -1,0 +1,679 @@
+Samsung Galaxy A05s (SM-A057G) Chipone ICNL9922C bare-metal QUPv3 SE0 SPI touch driver.
+
+Implements polled QUP0 SE0 GENI SPI (0x04a80000, GPIO 0..3 WEST mux 1, CS0, Mode 0,
+4.8 MHz) and Chipone TCS protocol (CRC-16/0x8005, 2-CS FW_ID/FW_VER/XY_INFO/STATUS reads,
+1-CS full-duplex opcode 3 for IRQ touch packets on GPIO 80, active-low reset on GPIO 86),
+feeding 1080x2400 contacts directly into touch_report() / sweet_hid_touch().
+
+diff --git a/bsd/dev/a05s_chipone_touch.h b/bsd/dev/a05s_chipone_touch.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/a05s_chipone_touch.h
+@@ -0,0 +1,641 @@
++/*
++ * Samsung Galaxy A05s (SM-A057G) Chipone ICNL9922C TDDI touchscreen driver.
++ *
++ * Verified against live SM-A057G hardware, stock A05s DTB/DTBO, gcc-khaje.c,
++ * pinctrl-khaje.c, msm-kernel spi-geni-qcom.c, and Samsung icnl9922c driver:
++ *   - Bus:    QUP0 SE0 SPI at 0x04a80000 (GPIO 0..3 WEST mux 1, CS0, Mode 0)
++ *   - Clocks: GCC 0x01400000 vote 0x7900c |= 0x07c0, RCG 0x1f148, CBCR 0x1f144
++ *   - Pins:   IRQ = GPIO 80 WEST (active low), RST = GPIO 86 WEST (active low)
++ *   - Panel:  1080 x 2400 integer coordinates (0..1079, 0..2399)
++ *   - Proto:  Chipone TCS over SPI (CRC-16/0x8005, 2-CS register reads, 1-CS
++ *             full-duplex opcode 3 for CMD_TP_DATA_COORDINATES_RO = 0x4103).
++ *
++ * Included from bsd/dev/sweet_touch.c (runs on the existing worker thread).
++ */
++#ifndef _A05S_CHIPONE_TOUCH_H_
++#define _A05S_CHIPONE_TOUCH_H_
++
++#define A05S_SE0_PA             0x04a80000u
++#define A05S_GCC_SE0_VOTE_BITS  0x07c0u     /* QUP0 wrapper bits 6..9 + SE0 bit 10 */
++#define A05S_GCC_SE0_CBCR       0x1f144u
++#define A05S_GCC_SE0_RCG_CMD    0x1f148u
++#define A05S_GCC_SE0_RCG_CFG    0x1f14cu
++#define A05S_GCC_SE0_RCG_DFS    0x1f15cu
++
++/* GENI common / SPI registers (qcom-geni-se.h + spi-geni-qcom.c) */
++#define A05S_GENI_FORCE_DEFAULT 0x020u
++#define A05S_GENI_OUTPUT_CTRL   0x024u
++#define A05S_GENI_CGC_CTRL      0x028u
++#define A05S_GENI_STATUS        0x040u
++#define A05S_GENI_M_CLK_CFG     0x048u
++#define A05S_GENI_IF_DISABLE    0x064u
++#define A05S_GENI_FW_REV        0x068u
++#define A05S_GENI_CLK_SEL       0x07cu
++#define A05S_SPI_CPHA           0x224u
++#define A05S_SPI_LOOPBACK       0x22cu
++#define A05S_SPI_CPOL           0x230u
++#define A05S_SPI_DEMUX_INV      0x24cu
++#define A05S_SPI_DEMUX_SEL      0x250u
++#define A05S_GENI_BYTE_GRAN     0x254u
++#define A05S_GENI_DMA_MODE_EN   0x258u
++#define A05S_SPI_TRANS_CFG      0x25cu
++#define A05S_TX_PACK0           0x260u
++#define A05S_TX_PACK1           0x264u
++#define A05S_SPI_WORD_LEN       0x268u
++#define A05S_SPI_TX_LEN         0x26cu
++#define A05S_SPI_RX_LEN         0x270u
++#define A05S_RX_PACK0           0x284u
++#define A05S_RX_PACK1           0x288u
++#define A05S_M_CMD0             0x600u
++#define A05S_M_CMD_CTRL         0x604u
++#define A05S_M_IRQ_STAT         0x610u
++#define A05S_M_IRQ_EN           0x614u
++#define A05S_M_IRQ_CLR          0x618u
++#define A05S_S_IRQ_CLR          0x648u
++#define A05S_TX_FIFO            0x700u
++#define A05S_RX_FIFO            0x780u
++#define A05S_TX_FIFO_STAT       0x800u
++#define A05S_RX_FIFO_STAT       0x804u
++#define A05S_TX_WM              0x80cu
++#define A05S_RX_WM              0x810u
++#define A05S_RX_RFR_WM          0x814u
++#define A05S_DMA_TX_CLR         0xc44u
++#define A05S_DMA_RX_CLR         0xd44u
++#define A05S_GSI_EVENT_EN       0xe18u
++#define A05S_SE_IRQ_EN          0xe1cu
++#define A05S_HW_PARAM_0         0xe24u
++#define A05S_HW_PARAM_1         0xe28u
++#define A05S_DMA_GEN_CFG        0xe30u
++
++/* GENI SPI primary sequencer opcodes (msm-kernel spi-geni-qcom.c) */
++#define A05S_SPI_OP_TX          1u
++#define A05S_SPI_OP_RX          2u
++#define A05S_SPI_OP_TX_RX       3u          /* SPI_TX_ONLY | SPI_RX_ONLY = full duplex */
++#define A05S_SPI_OP_CS_ASSERT   8u
++#define A05S_SPI_OP_CS_DEASSERT 9u
++#define A05S_SPI_FRAGMENTATION  (1u << 2)
++#define A05S_SPI_ERR_MASK       (0x0eu | (3u << 24) | (3u << 28))
++
++/* Chipone ICNL9922C TCS protocol constants (cts_tcs.c + cts_core.h) */
++#define CTS_TCS_RD_ADDR         0xF1u
++#define CTS_TCS_WR_ADDR         0xF0u
++#define CTS_CMD_FW_ID           0x4003u
++#define CTS_CMD_FW_VER          0x4005u
++#define CTS_CMD_XY_INFO         0x4007u
++#define CTS_CMD_COORDS          0x4103u
++#define CTS_CMD_STATUS          0x4125u
++#define CTS_TOUCH_INFO_SIZE     112u        /* 2 + 10*7 + 40 */
++#define CTS_TCS_TAIL_SIZE       5u          /* ecode(1) + cmd(2) + crc16(2) */
++#define CTS_TOUCH_FRAME_SIZE    (CTS_TOUCH_INFO_SIZE + CTS_TCS_TAIL_SIZE) /* 117 */
++#define CTS_EVENT_DOWN          1u
++#define CTS_EVENT_MOVE          2u
++#define CTS_EVENT_STAY          3u
++#define CTS_EVENT_UP            4u
++
++static struct {
++	vm_offset_t se;
++	uint32_t tx_depth;
++	uint8_t tx_buf[160];
++	uint8_t rx_buf[160];
++} a05s_tp;
++
++/* Exact Chipone CRC-16 (poly 0x8005, init 0) from Samsung icnl9922c cts_firmware.c */
++static uint16_t
++a05s_cts_crc16(const uint8_t *data, size_t len)
++{
++	static const uint16_t tbl[256] = {
++		0x0000, 0x8005, 0x800F, 0x000A, 0x801B, 0x001E, 0x0014, 0x8011,
++		0x8033, 0x0036, 0x003C, 0x8039, 0x0028, 0x802D, 0x8027, 0x0022,
++		0x8063, 0x0066, 0x006C, 0x8069, 0x0078, 0x807D, 0x8077, 0x0072,
++		0x0050, 0x8055, 0x805F, 0x005A, 0x804B, 0x004E, 0x0044, 0x8041,
++		0x80C3, 0x00C6, 0x00CC, 0x80C9, 0x00D8, 0x80DD, 0x80D7, 0x00D2,
++		0x00F0, 0x80F5, 0x80FF, 0x00FA, 0x80EB, 0x00EE, 0x00E4, 0x80E1,
++		0x00A0, 0x80A5, 0x80AF, 0x00AA, 0x80BB, 0x00BE, 0x00B4, 0x80B1,
++		0x8093, 0x0096, 0x009C, 0x8099, 0x0088, 0x808D, 0x8087, 0x0082,
++		0x8183, 0x0186, 0x018C, 0x8189, 0x0198, 0x819D, 0x8197, 0x0192,
++		0x01B0, 0x81B5, 0x81BF, 0x01BA, 0x81AB, 0x01AE, 0x01A4, 0x81A1,
++		0x01E0, 0x81E5, 0x81EF, 0x01EA, 0x81FB, 0x01FE, 0x01F4, 0x81F1,
++		0x81D3, 0x01D6, 0x01DC, 0x81D9, 0x01C8, 0x81CD, 0x81C7, 0x01C2,
++		0x0140, 0x8145, 0x814F, 0x014A, 0x815B, 0x015E, 0x0154, 0x8151,
++		0x8173, 0x0176, 0x017C, 0x8179, 0x0168, 0x816D, 0x8167, 0x0162,
++		0x8123, 0x0126, 0x012C, 0x8129, 0x0138, 0x813D, 0x8137, 0x0132,
++		0x0110, 0x8115, 0x811F, 0x011A, 0x810B, 0x010E, 0x0104, 0x8101,
++		0x8303, 0x0306, 0x030C, 0x8309, 0x0318, 0x831D, 0x8317, 0x0312,
++		0x0330, 0x8335, 0x833F, 0x033A, 0x832B, 0x032E, 0x0324, 0x8321,
++		0x0360, 0x8365, 0x836F, 0x036A, 0x837B, 0x037E, 0x0374, 0x8371,
++		0x8353, 0x0356, 0x035C, 0x8359, 0x0348, 0x834D, 0x8347, 0x0342,
++		0x03C0, 0x83C5, 0x83CF, 0x03CA, 0x83DB, 0x03DE, 0x03D4, 0x83D1,
++		0x83F3, 0x03F6, 0x03FC, 0x83F9, 0x03E8, 0x83ED, 0x83E7, 0x03E2,
++		0x83A3, 0x03A6, 0x03AC, 0x83A9, 0x03B8, 0x83BD, 0x83B7, 0x03B2,
++		0x0390, 0x8395, 0x839F, 0x039A, 0x838B, 0x038E, 0x0384, 0x8381,
++		0x0280, 0x8285, 0x828F, 0x028A, 0x829B, 0x029E, 0x0294, 0x8291,
++		0x82B3, 0x02B6, 0x02BC, 0x82B9, 0x02A8, 0x82AD, 0x82A7, 0x02A2,
++		0x82E3, 0x02E6, 0x02EC, 0x82E9, 0x02F8, 0x82FD, 0x82F7, 0x02F2,
++		0x02D0, 0x82D5, 0x82DF, 0x02DA, 0x82CB, 0x02CE, 0x02C4, 0x82C1,
++		0x8243, 0x0246, 0x024C, 0x8249, 0x0258, 0x825D, 0x8257, 0x0252,
++		0x0270, 0x8275, 0x827F, 0x027A, 0x826B, 0x026E, 0x0264, 0x8261,
++		0x0220, 0x8225, 0x822F, 0x022A, 0x823B, 0x023E, 0x0234, 0x8231,
++		0x8213, 0x0216, 0x021C, 0x8219, 0x0208, 0x820D, 0x8207, 0x0202,
++	};
++	uint16_t crc = 0;
++	while (len--) {
++		crc = (uint16_t)((crc << 8) ^ tbl[((crc >> 8) ^ *data++) & 0xffu]);
++	}
++	return crc;
++}
++
++static inline uint16_t
++a05s_le16(const uint8_t *p)
++{
++	return (uint16_t)((unsigned)p[0] | ((unsigned)p[1] << 8));
++}
++
++/* Configure a WEST-tile TLMM pin (GPIO 0..3, 80, 86 are all on WEST 0x00500000). */
++static void
++a05s_west_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	uint32_t off = TOUCH_GPIO_CFG(pin);
++	uint32_t cfg = touch_rd(st.west, off);
++	if (out) {
++		touch_wr(st.west, TOUCH_GPIO_IO(pin),
++		    (touch_rd(st.west, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	if (cfg & (1u << 11)) {
++		cfg |= 1u << 12; /* EGPIO enable when present */
++	}
++	touch_wr(st.west, off, cfg);
++}
++
++static void
++a05s_spi_abort(void)
++{
++	bool done = false;
++	touch_wr(a05s_tp.se, A05S_TX_WM, 0);
++	touch_wr(a05s_tp.se, A05S_M_CMD_CTRL, 4u); /* CANCEL */
++	for (unsigned i = 0; i < 2000; ++i) {
++		if (touch_rd(a05s_tp.se, A05S_M_IRQ_STAT) & (1u << 4)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done) {
++		touch_wr(a05s_tp.se, A05S_M_CMD_CTRL, 2u); /* ABORT */
++		for (unsigned i = 0; i < 2000; ++i) {
++			if (touch_rd(a05s_tp.se, A05S_M_IRQ_STAT) & (1u << 5)) {
++				done = true;
++				break;
++			}
++			delay(1);
++		}
++	}
++	(void)touch_wait_clear(a05s_tp.se, A05S_GENI_STATUS, 1u);
++	for (unsigned i = 0; i < 64 && (touch_rd(a05s_tp.se, A05S_RX_FIFO_STAT) & 0x01ffffffu); ++i) {
++		(void)touch_rd(a05s_tp.se, A05S_RX_FIFO);
++	}
++	touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, 0xffffffffu);
++}
++
++static bool
++a05s_spi_cs(bool assert_cs)
++{
++	if (!touch_wait_clear(a05s_tp.se, A05S_GENI_STATUS, 1u)) {
++		a05s_spi_abort();
++		if (touch_rd(a05s_tp.se, A05S_GENI_STATUS) & 1u) {
++			return false;
++		}
++	}
++	touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, 0xffffffffu);
++	touch_wr(a05s_tp.se, A05S_M_CMD0,
++	    (assert_cs ? A05S_SPI_OP_CS_ASSERT : A05S_SPI_OP_CS_DEASSERT) << 27);
++	for (unsigned i = 0; i < 5000; ++i) {
++		uint32_t irq = touch_rd(a05s_tp.se, A05S_M_IRQ_STAT);
++		if (irq & A05S_SPI_ERR_MASK) {
++			touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, irq);
++			a05s_spi_abort();
++			return false;
++		}
++		if (irq & 1u) {
++			touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, irq);
++			return true;
++		}
++		delay(1);
++	}
++	a05s_spi_abort();
++	return false;
++}
++
++static unsigned
++a05s_spi_drain_rx(uint8_t *rx, unsigned rx_len, unsigned rx_pos)
++{
++	uint32_t st_rx = touch_rd(a05s_tp.se, A05S_RX_FIFO_STAT);
++	unsigned wc = st_rx & 0x01ffffffu;
++	if (!wc) {
++		return rx_pos;
++	}
++	unsigned avail = wc * 4u;
++	if (st_rx & (1u << 31)) {
++		unsigned last = (st_rx >> 28) & 7u;
++		if (last && last < 4u) {
++			avail -= (4u - last);
++		}
++	}
++	if (rx_pos + avail > rx_len) {
++		avail = rx_len - rx_pos;
++	}
++	unsigned words = (avail + 3u) / 4u;
++	if (words > wc) {
++		words = wc;
++	}
++	for (unsigned w = 0; w < words; ++w) {
++		uint32_t val = touch_rd(a05s_tp.se, A05S_RX_FIFO);
++		for (unsigned b = 0; b < 4u && rx_pos < rx_len; ++b) {
++			rx[rx_pos++] = (uint8_t)(val >> (8u * b));
++		}
++	}
++	return rx_pos;
++}
++
++static int
++a05s_spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	if (!len || (!tx && !rx)) {
++		return EINVAL;
++	}
++	if (!a05s_spi_cs(true)) {
++		return EBUSY;
++	}
++	uint32_t op = (tx ? A05S_SPI_OP_TX : 0u) | (rx ? A05S_SPI_OP_RX : 0u);
++	unsigned tx_len = tx ? len : 0u;
++	unsigned rx_len = rx ? len : 0u;
++	unsigned tx_pos = 0, rx_pos = 0;
++
++	touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, 0xffffffffu);
++	if (tx) {
++		touch_wr(a05s_tp.se, A05S_SPI_TX_LEN, len & 0x00ffffffu);
++	}
++	if (rx) {
++		touch_wr(a05s_tp.se, A05S_SPI_RX_LEN, len & 0x00ffffffu);
++	}
++	touch_wr(a05s_tp.se, A05S_M_CMD0, (op << 27) | A05S_SPI_FRAGMENTATION);
++
++	int err = ETIMEDOUT;
++	for (unsigned iter = 0; iter < 50000; ++iter) {
++		bool progressed = false;
++		if (rx && rx_pos < rx_len) {
++			unsigned npos = a05s_spi_drain_rx(rx, rx_len, rx_pos);
++			if (npos != rx_pos) {
++				rx_pos = npos;
++				progressed = true;
++			}
++		}
++		if (tx && tx_pos < tx_len) {
++			unsigned used = touch_rd(a05s_tp.se, A05S_TX_FIFO_STAT) & 0x0fffffffu;
++			while (used < a05s_tp.tx_depth && tx_pos < tx_len) {
++				uint32_t w = 0;
++				for (unsigned b = 0; b < 4u && tx_pos < tx_len; ++b) {
++					w |= (uint32_t)tx[tx_pos++] << (8u * b);
++				}
++				touch_wr(a05s_tp.se, A05S_TX_FIFO, w);
++				used++;
++				progressed = true;
++			}
++		}
++		uint32_t irq = touch_rd(a05s_tp.se, A05S_M_IRQ_STAT);
++		st.irq_last = irq;
++		st.irq_status |= irq;
++		if (irq & A05S_SPI_ERR_MASK) {
++			err = EIO;
++			break;
++		}
++		if (irq & 1u) {
++			if (rx && rx_pos < rx_len) {
++				rx_pos = a05s_spi_drain_rx(rx, rx_len, rx_pos);
++			}
++			touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, irq);
++			err = (tx_pos == tx_len && rx_pos == rx_len) ? 0 : EIO;
++			break;
++		}
++		if (irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)) {
++			touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		}
++		if (!progressed) {
++			delay(1);
++		}
++	}
++	if (err) {
++		a05s_spi_abort();
++	}
++	(void)a05s_spi_cs(false);
++	return err;
++}
++
++static void
++a05s_tcs_pack_read(uint8_t *tx, uint16_t cmd, uint16_t datlen)
++{
++	uint16_t c = (uint16_t)(cmd & ~(1u << 13));
++	tx[0] = (uint8_t)CTS_TCS_RD_ADDR;
++	tx[1] = (uint8_t)(c & 0xffu);
++	tx[2] = (uint8_t)((c >> 8) & 0xffu);
++	tx[3] = (uint8_t)(datlen & 0xffu);
++	tx[4] = (uint8_t)((datlen >> 8) & 0xffu);
++	uint16_t crc = a05s_cts_crc16(tx, 5);
++	tx[5] = (uint8_t)(crc & 0xffu);
++	tx[6] = (uint8_t)((crc >> 8) & 0xffu);
++}
++
++/* Standard 2-CS Chipone TCS read (cts_tcs_spi_read). */
++static int
++a05s_tcs_read(uint16_t cmd, uint8_t *out, unsigned len)
++{
++	if (len + CTS_TCS_TAIL_SIZE > sizeof(a05s_tp.rx_buf)) {
++		return EINVAL;
++	}
++	a05s_tcs_pack_read(a05s_tp.tx_buf, cmd, (uint16_t)len);
++	int err = a05s_spi_xfer(a05s_tp.tx_buf, NULL, 7);
++	if (err) {
++		return err;
++	}
++	delay(100);
++	unsigned rxlen = len + CTS_TCS_TAIL_SIZE;
++	memset(a05s_tp.rx_buf, 0, rxlen);
++	err = a05s_spi_xfer(NULL, a05s_tp.rx_buf, rxlen);
++	if (err) {
++		return err;
++	}
++	uint16_t crc_rx = a05s_le16(a05s_tp.rx_buf + rxlen - 2u);
++	uint16_t crc_ok = a05s_cts_crc16(a05s_tp.rx_buf, rxlen - 2u);
++	delay(100);
++	if (crc_rx != crc_ok) {
++		return EIO;
++	}
++	if (a05s_tp.rx_buf[len] != 0) {
++		return EIO;
++	}
++	memcpy(out, a05s_tp.rx_buf, len);
++	return 0;
++}
++
++/* 1-CS full-duplex Chipone TCS read used for IRQ touch packets (cts_tcs_spi_read_1_cs). */
++static int
++a05s_tcs_read_1cs(uint16_t cmd, uint8_t *out, unsigned rxlen)
++{
++	if (rxlen < CTS_TCS_TAIL_SIZE || rxlen > sizeof(a05s_tp.tx_buf)) {
++		return EINVAL;
++	}
++	memset(a05s_tp.tx_buf, 0, rxlen);
++	memset(a05s_tp.rx_buf, 0, rxlen);
++	a05s_tcs_pack_read(a05s_tp.tx_buf, cmd, (uint16_t)rxlen);
++	int err = a05s_spi_xfer(a05s_tp.tx_buf, a05s_tp.rx_buf, rxlen);
++	if (err) {
++		return err;
++	}
++	uint16_t crc_rx = a05s_le16(a05s_tp.rx_buf + rxlen - 2u);
++	uint16_t crc_ok = a05s_cts_crc16(a05s_tp.rx_buf, rxlen - 2u);
++	if (crc_rx != crc_ok) {
++		return EIO;
++	}
++	memcpy(out, a05s_tp.rx_buf, rxlen - CTS_TCS_TAIL_SIZE);
++	return 0;
++}
++
++static bool
++a05s_chipone_init_hw(void)
++{
++	uint32_t vote = touch_rd(st.gcc, TOUCH_GCC_VOTE);
++	uint32_t dfs = touch_rd(st.gcc, A05S_GCC_SE0_RCG_DFS);
++	printf("A05S TOUCH: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x cbcr=%#x before\n",
++	    vote, touch_rd(st.gcc, A05S_GCC_SE0_RCG_CMD),
++	    touch_rd(st.gcc, A05S_GCC_SE0_RCG_CFG), dfs,
++	    touch_rd(st.gcc, A05S_GCC_SE0_CBCR));
++	touch_wr(st.gcc, TOUCH_GCC_VOTE, vote | A05S_GCC_SE0_VOTE_BITS);
++	if (!(dfs & 1u)) {
++		touch_wr(st.gcc, A05S_GCC_SE0_RCG_CFG, 1u); /* XO 19.2 MHz, div 1 */
++		touch_wr(st.gcc, A05S_GCC_SE0_RCG_CMD, touch_rd(st.gcc, A05S_GCC_SE0_RCG_CMD) | 1u);
++		if (!touch_wait_clear(st.gcc, A05S_GCC_SE0_RCG_CMD, 1u)) {
++			printf("A05S TOUCH: SE0 RCG update timeout\n");
++			return false;
++		}
++	}
++	if (!touch_wait_clear(st.gcc, A05S_GCC_SE0_CBCR, 1u << 31)) {
++		printf("A05S TOUCH: SE0 branch halted (%#x)\n", touch_rd(st.gcc, A05S_GCC_SE0_CBCR));
++		return false;
++	}
++
++	a05s_tp.se = ml_io_map(A05S_SE0_PA, 0x4000u);
++	if (!a05s_tp.se) {
++		printf("A05S TOUCH: failed to map QUP0 SE0\n");
++		return false;
++	}
++
++	uint32_t fw = touch_rd(a05s_tp.se, A05S_GENI_FW_REV);
++	uint32_t if_dis = touch_rd(a05s_tp.se, A05S_GENI_IF_DISABLE);
++	uint32_t hw0 = touch_rd(a05s_tp.se, A05S_HW_PARAM_0);
++	uint32_t hw1 = touch_rd(a05s_tp.se, A05S_HW_PARAM_1);
++	uint32_t proto = (fw >> 8) & 0xffu;
++	uint32_t tx_width = (hw0 >> 24) & 0x3fu;
++	uint32_t rx_width = (hw1 >> 24) & 0x3fu;
++	a05s_tp.tx_depth = (hw0 >> 16) & 0x3fu;
++	printf("A05S TOUCH: SE0 fw=%#x proto=%u if_dis=%#x status=%#x tx=%ux%u rx=%ux%u\n",
++	    fw, proto, if_dis, touch_rd(a05s_tp.se, A05S_GENI_STATUS),
++	    a05s_tp.tx_depth, tx_width, (hw1 >> 16) & 0x3fu, rx_width);
++	if (proto != 1u || (if_dis & 1u) || tx_width != 32u || rx_width != 32u || a05s_tp.tx_depth < 4u) {
++		printf("A05S TOUCH: SE0 not usable as 32-bit FIFO SPI (proto=%u)\n", proto);
++		return false;
++	}
++
++	if (touch_rd(a05s_tp.se, A05S_GENI_STATUS) & 1u) {
++		a05s_spi_abort();
++	}
++
++	/* geni_se_init + FIFO mode (qcom-geni-se.c) */
++	touch_wr(a05s_tp.se, A05S_GSI_EVENT_EN, 0u);
++	touch_wr(a05s_tp.se, A05S_M_IRQ_CLR, 0xffffffffu);
++	touch_wr(a05s_tp.se, A05S_S_IRQ_CLR, 0xffffffffu);
++	touch_wr(a05s_tp.se, A05S_DMA_TX_CLR, 0xffffffffu);
++	touch_wr(a05s_tp.se, A05S_DMA_RX_CLR, 0xffffffffu);
++	touch_wr(a05s_tp.se, A05S_GENI_CGC_CTRL, touch_rd(a05s_tp.se, A05S_GENI_CGC_CTRL) | 0x7fu);
++	touch_wr(a05s_tp.se, A05S_DMA_GEN_CFG, touch_rd(a05s_tp.se, A05S_DMA_GEN_CFG) | 0x0fu);
++	touch_wr(a05s_tp.se, A05S_GENI_OUTPUT_CTRL, 0x7fu);
++	touch_wr(a05s_tp.se, A05S_GENI_FORCE_DEFAULT, 1u);
++	touch_wr(a05s_tp.se, A05S_SE_IRQ_EN, touch_rd(a05s_tp.se, A05S_SE_IRQ_EN) | 0x0fu);
++	touch_wr(a05s_tp.se, A05S_GENI_DMA_MODE_EN, touch_rd(a05s_tp.se, A05S_GENI_DMA_MODE_EN) & ~1u);
++	touch_wr(a05s_tp.se, A05S_RX_WM, a05s_tp.tx_depth > 3u ? a05s_tp.tx_depth - 3u : 1u);
++	touch_wr(a05s_tp.se, A05S_RX_RFR_WM, a05s_tp.tx_depth > 2u ? a05s_tp.tx_depth - 2u : 2u);
++	touch_wr(a05s_tp.se, A05S_M_IRQ_EN, SE_EVENTS);
++
++	/* SPI Mode 0, CS0 (cts_platform.c), 8-bit MSB-first 4x8 packing */
++	touch_wr(a05s_tp.se, A05S_SPI_LOOPBACK, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_DEMUX_SEL, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_CPHA, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_CPOL, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_DEMUX_INV, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_TRANS_CFG, touch_rd(a05s_tp.se, A05S_SPI_TRANS_CFG) & ~2u);
++	touch_wr(a05s_tp.se, A05S_TX_PACK0, SE_PACK0);
++	touch_wr(a05s_tp.se, A05S_TX_PACK1, SE_PACK1);
++	touch_wr(a05s_tp.se, A05S_RX_PACK0, SE_PACK0);
++	touch_wr(a05s_tp.se, A05S_RX_PACK1, SE_PACK1);
++	touch_wr(a05s_tp.se, A05S_GENI_BYTE_GRAN, 0u);
++	touch_wr(a05s_tp.se, A05S_SPI_WORD_LEN, 4u); /* 8 - MIN_WORD_LEN(4) */
++
++	uint32_t div = 4u; /* 19.2 MHz / 4 = 4.8 MHz (within Chipone 6 MHz spec) */
++	(void)PE_parse_boot_argn("a05sspdiv", &div, sizeof(div));
++	if (div < 1u || div > 64u) {
++		div = 4u;
++	}
++	touch_wr(a05s_tp.se, A05S_GENI_CLK_SEL, 0u);
++	touch_wr(a05s_tp.se, A05S_GENI_M_CLK_CFG, (div << 4) | 1u);
++
++	/* Pinmux WEST GPIO 0..3 = qup0 (mux 1, 6 mA), GPIO 80 = INT, GPIO 86 = RST */
++	printf("A05S TOUCH: pins before g0=%#x g3=%#x irq80=%#x/%#x rst86=%#x/%#x\n",
++	    touch_rd(st.west, TOUCH_GPIO_CFG(0)), touch_rd(st.west, TOUCH_GPIO_CFG(3)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(TOUCH_PIN_IRQ)), touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(TOUCH_PIN_RESET)), touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_RESET)));
++	for (unsigned pin = 0; pin <= 3u; ++pin) {
++		a05s_west_gpio(pin, 1u, 0u, 2u, false, false);
++	}
++	a05s_west_gpio(TOUCH_PIN_IRQ, 0u, 3u, 3u, false, false);
++	a05s_west_gpio(TOUCH_PIN_RESET, 0u, 3u, 3u, true, true);
++	touch_wait(5);
++	return true;
++}
++
++static void
++a05s_chipone_reset(void)
++{
++	/* Exact timing from Samsung cts_plat_reset_device: 1 ms H, 10 ms L, 40 ms H */
++	a05s_west_gpio(TOUCH_PIN_RESET, 0u, 3u, 3u, true, true);
++	touch_wait(2);
++	a05s_west_gpio(TOUCH_PIN_RESET, 0u, 3u, 3u, true, false);
++	touch_wait(10);
++	a05s_west_gpio(TOUCH_PIN_RESET, 0u, 3u, 3u, true, true);
++	touch_wait(60);
++}
++
++static int
++a05s_chipone_parse_frame(const uint8_t *info, bool log_changes)
++{
++	unsigned num = info[1];
++	if (num > TOUCH_MAX) {
++		return EIO;
++	}
++	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
++	uint32_t mask = 0;
++	for (unsigned i = 0; i < num; ++i) {
++		const uint8_t *m = info + 2u + i * 7u;
++		unsigned id = m[0];
++		unsigned px = a05s_le16(m + 1u);
++		unsigned py = a05s_le16(m + 3u);
++		unsigned ev = m[6];
++		if (id >= TOUCH_MAX) {
++			continue;
++		}
++		if (ev == CTS_EVENT_DOWN || ev == CTS_EVENT_MOVE || ev == CTS_EVENT_STAY) {
++			if (px > 1079u) px = 1079u;
++			if (py > 2399u) py = 2399u;
++			x[id] = (int)px;
++			y[id] = (int)py;
++			mask |= 1u << id;
++		}
++	}
++	uint32_t prev = st.active;
++	st.s_frames++;
++	touch_report(mask, x, y);
++	if (log_changes && (mask != prev || (mask && (st.s_frames % 15u) == 0))) {
++		printf("A05S TOUCH: active=%#x num=%u last=(%d,%d) down=%u up=%u\n",
++		    st.active, num, st.s_lastx, st.s_lasty, st.s_down, st.s_up);
++	}
++	return 0;
++}
++
++static void
++a05s_chipone_run(void)
++{
++	st.stage = "a05s spi init";
++	if (!a05s_chipone_init_hw()) {
++		return;
++	}
++
++	int force_rst = 0;
++	(void)PE_parse_boot_argn("a05stouchrst", &force_rst, sizeof(force_rst));
++	if (force_rst == 1) {
++		printf("A05S TOUCH: pulsing reset GPIO 86 (a05stouchrst=1)\n");
++		a05s_chipone_reset();
++	}
++
++	uint8_t idbuf[4] = {0}, verbuf[4] = {0}, xybuf[10] = {0};
++	int err = a05s_tcs_read(CTS_CMD_FW_ID, idbuf, sizeof(idbuf));
++	if (err) {
++		printf("A05S TOUCH: first FW_ID probe err=%d raw=%02x %02x %02x %02x %02x %02x %02x %02x %02x; pulsing reset\n",
++		    err, a05s_tp.rx_buf[0], a05s_tp.rx_buf[1], a05s_tp.rx_buf[2], a05s_tp.rx_buf[3],
++		    a05s_tp.rx_buf[4], a05s_tp.rx_buf[5], a05s_tp.rx_buf[6], a05s_tp.rx_buf[7], a05s_tp.rx_buf[8]);
++		a05s_chipone_reset();
++		err = a05s_tcs_read(CTS_CMD_FW_ID, idbuf, sizeof(idbuf));
++	}
++	if (err) {
++		printf("A05S TOUCH: FW_ID probe failed err=%d raw=%02x %02x %02x %02x %02x %02x %02x %02x %02x; stopping\n",
++		    err, a05s_tp.rx_buf[0], a05s_tp.rx_buf[1], a05s_tp.rx_buf[2], a05s_tp.rx_buf[3],
++		    a05s_tp.rx_buf[4], a05s_tp.rx_buf[5], a05s_tp.rx_buf[6], a05s_tp.rx_buf[7], a05s_tp.rx_buf[8]);
++		return;
++	}
++	uint16_t fwid = a05s_le16(idbuf);
++	uint16_t fwver = 0, libver = 0, rx = 0, ry = 0;
++	if (a05s_tcs_read(CTS_CMD_FW_VER, verbuf, sizeof(verbuf)) == 0) {
++		fwver = a05s_le16(verbuf);
++		libver = a05s_le16(verbuf + 2);
++	}
++	if (a05s_tcs_read(CTS_CMD_XY_INFO, xybuf, sizeof(xybuf)) == 0) {
++		rx = a05s_le16(xybuf);
++		ry = a05s_le16(xybuf + 2);
++	}
++	printf("A05S TOUCH: Chipone ICNL9922C ONLINE fwid=%#x fwver=%#x lib=%#x res=%ux%u cols=%u rows=%u\n",
++	    fwid, fwver, libver, rx, ry, xybuf[4], xybuf[5]);
++
++	st.stage = "a05s polling";
++	uint8_t info[CTS_TOUCH_INFO_SIZE];
++	unsigned errors = 0, polls = 0, idle_ms = 0;
++	while (!st.dead) {
++		if (st.diag == 3 && ++polls % 5000u == 0) {
++			printf("A05S TOUCH: frames=%u errors=%u down=%u up=%u last=%d,%d active=%#x irq80=%u\n",
++			    st.s_frames, st.s_errs, st.s_down, st.s_up, st.s_lastx, st.s_lasty,
++			    st.active, touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
++		}
++		bool int_low = !(touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
++		bool do_poll = false;
++		if (int_low) {
++			idle_ms = 0;
++			err = a05s_tcs_read_1cs(CTS_CMD_COORDS, info, CTS_TOUCH_FRAME_SIZE);
++			if (err) {
++				err = a05s_tcs_read(CTS_CMD_STATUS, info, CTS_TOUCH_INFO_SIZE);
++			}
++			do_poll = true;
++		} else if (st.active && ++idle_ms >= 200u) {
++			idle_ms = 0;
++			err = a05s_tcs_read(CTS_CMD_STATUS, info, CTS_TOUCH_INFO_SIZE);
++			do_poll = true;
++		}
++		if (do_poll) {
++			if (!err) {
++				err = a05s_chipone_parse_frame(info, st.diag == 3);
++			}
++			if (err) {
++				st.s_errs++;
++				st.s_lasterr = err;
++				if ((errors++ % 50u) == 0) {
++					printf("A05S TOUCH: read err=%d irq=%#x\n", err, st.irq_status);
++				}
++				if (errors == 10u) {
++					touch_report(0, st.x, st.y);
++				}
++			} else {
++				errors = 0;
++			}
++		}
++		touch_wait(1);
++	}
++	touch_report(0, st.x, st.y);
++}
++
++#endif /* _A05S_CHIPONE_TOUCH_H_ */
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1069,6 +1069,7 @@
+ }
+ 
+ #include "spes_gpu_backend.h"
++#include "a05s_chipone_touch.h"
+ 
+ static void
+ spes_glink_rpm_probe(void)
+@@ -2449,7 +2450,14 @@
+ 		}
+ 		spes_gpu_power_probe();
+ 		spes_glink_rpm_probe();
+-		printf("A05S WORKER: GPU stage complete; FocalTech SE2 safely skipped\n");
++		int a05s_touch = 0, sw_touch = 0;
++		(void)PE_parse_boot_argn("a05stouch", &a05s_touch, sizeof(a05s_touch));
++		(void)PE_parse_boot_argn("sweettouch", &sw_touch, sizeof(sw_touch));
++		if (a05s_touch == 1 || sw_touch == 1) {
++			a05s_chipone_run();
++		} else {
++			printf("A05S WORKER: GPU stage complete; touch skipped (a05stouch=0)\n");
++		}
+ 		goto out;
+ 	}
+ 	printf("SWEET TOUCH: mapping GCC/TLMM/SE2\n");
