@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: A05s Port <a05s@local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 173] a05s: fix QoS 0x88 RX decap, Open TX NO_ENCRYPT, active channel flags, and Wi-Fi diag
+
+- Handle 802.11 QoS Data frames (0x88, +2 bytes + WCN3990 4-byte native-wifi
+  alignment padding and optional unstripped IV) in w_rx_native() so EAPOL
+  and DHCP replies from QoS-sending APs / Android hotspots are not dropped.
+- Set TXF0_NO_ENCRYPT on Open networks (!s_ptk_set) in w_tx_ether().
+- Clear WMI_CHAN_FLAG_PASSIVE / REDWOOD_STA_CHANNEL_PASSIVE on active non-DFS
+  channels (2.4 GHz ch 1-11, 5 GHz UNII-1/UNII-3) and preserve 5 GHz basic rates.
+- Advertise APPLE80211_CAP_TKIP (bit 1) in CARD_CAPABILITIES for mixed WPA2
+  routers that use TKIP group cipher with CCMP pairwise (already supported by
+  SpesModem w_install_key).
+- Add opt-in RAM-only join + DHCP diagnostic thread via a05s_wifi_ssid=.
+---
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -307,7 +307,7 @@
+ 		 * for a WPA2 network ("Unable to join").
+ 		 */
+ 		uint8_t bits[13] = { 0 };
+-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 14, 17, 19 };
+ 
+ 		for (unsigned i = 0; i < sizeof(has); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+diff --git a/bsd/dev/spes_sta.c b/bsd/dev/spes_sta.c
+--- a/bsd/dev/spes_sta.c
++++ b/bsd/dev/spes_sta.c
+@@ -143,8 +143,10 @@
+ {
+ 	unsigned n = 0;
+ 	for (; n < most && n < sizeof(sta_freqs) / sizeof(sta_freqs[0]); n++) {
+-		channels[n].frequency = sta_freqs[n];
+-		channels[n].flags = REDWOOD_STA_CHANNEL_PASSIVE;
++		uint16_t f = sta_freqs[n];
++		channels[n].frequency = f;
++		bool passive = (f >= 2467 && f <= 2484) || (f >= 5260 && f <= 5700);
++		channels[n].flags = passive ? REDWOOD_STA_CHANNEL_PASSIVE : 0;
+ 	}
+ 	return n;
+ }
+diff --git a/iokit/Kernel/arm/SpesModem.cpp b/iokit/Kernel/arm/SpesModem.cpp
+--- a/iokit/Kernel/arm/SpesModem.cpp
++++ b/iokit/Kernel/arm/SpesModem.cpp
+@@ -5161,8 +5161,10 @@
+ 	p = put32(wmi_put_tlv(p, TAG_SCAN_CHAN_LIST_CMD, 4), NFREQ);
+ 	p = wmi_put_tlv(p, TAG_ARRAY_STRUCT, NFREQ * (4 + 24));
+ 	for (uint32_t i = 0; i < NFREQ; i++) {
+-		uint32_t mode = scan_freqs[i] < 4000 ? 1 : 0;
+-		uint32_t flags = mode | (1u << 7) | (1u << 11) | (scan_freqs[i] < 4000 ? 0 : (1u << 12));
++		uint32_t f = scan_freqs[i];
++		uint32_t mode = f < 4000 ? 1 : 0;
++		bool passive = !a05s_is_platform() || (f >= 2467 && f <= 2484) || (f >= 5260 && f <= 5700);
++		uint32_t flags = mode | (passive ? (1u << 7) : 0u) | (1u << 11) | (f < 4000 ? 0 : (1u << 12));
+ 		c = wmi_put_tlv(p, TAG_CHANNEL, 24);
+ 		c = put32(c, scan_freqs[i]);
+ 		c = put32(c, scan_freqs[i]);
+@@ -6131,8 +6133,12 @@
+ 	p = w_p32(p, 0);
+ 	r = wmi_put_tlv(p, TAG_ARRAY_BYTE, rl);
+ 	for (uint32_t i = 0; i < n && i < 16; i++) {
+-		uint8_t v = rates[i] & 0x7F;
+-		r[i] = (v == 2 || v == 4 || v == 11 || v == 22) ? (uint8_t)(v | 0x80) : v;
++		if (s_freq >= 4000) {
++			r[i] = rates[i];
++		} else {
++			uint8_t v = rates[i] & 0x7F;
++			r[i] = (v == 2 || v == 4 || v == 11 || v == 22) ? (uint8_t)(v | 0x80) : v;
++		}
+ 	}
+ 	p = r + rl;
+ 	p = wmi_put_tlv(p, TAG_ARRAY_BYTE, 0);
+@@ -6235,7 +6241,8 @@
+ 	}
+ 	bzero(f, 24);
+ 	f[0] = 0x08;                                /* data */
+-	f[1] = (uint8_t)(0x01 | (s_ptk_set && !clear ? 0x40 : 0));   /* to DS (+ protected once keyed) */
++	bool no_enc = clear || !s_ptk_set;
++	f[1] = (uint8_t)(0x01 | (!no_enc ? 0x40 : 0)); /* to DS (+ protected once keyed) */
+ 	memcpy(f + 4, s_bssid, 6);                  /* addr1: the AP */
+ 	memcpy(f + 10, our_mac, 6);                 /* addr2: us */
+ 	memcpy(f + 16, e, 6);                       /* addr3: the destination */
+@@ -6243,7 +6250,7 @@
+ 	memcpy(f + 24, snap, 6);
+ 	memcpy(f + 30, e + 12, 2);                  /* ethertype */
+ 	memcpy(f + 32, e + 14, len - 14);
+-	return htt_tx_frame(f, (uint32_t)(len - 14 + 32), clear);
++	return htt_tx_frame(f, (uint32_t)(len - 14 + 32), no_enc);
+ }
+ 
+ /* ---- WPA2 4-way handshake (EAPOL-Key, descriptor version 2: HMAC-SHA1-128 MIC, AES key wrap) */
+@@ -6563,6 +6570,7 @@
+ 	if (s_state == S_START) {
+ 		if (s_start_resp) {
+ 			if (s_start_status != 0) {
++				LOG("t=%u ms: join: VDEV_START failed status %d", g_ms, s_start_status);
+ 				w_join_end(EIO);
+ 				return;
+ 			}
+@@ -6597,15 +6605,36 @@
+ w_rx_native(const uint8_t *f, uint32_t len)
+ {
+ 	uint8_t e[14 + 1600];
+-	if (len < 24 + 8 || (f[0] & 0x0C) != 0x08) {
+-		return;                                 /* data frames only */
++	if (len < 24 + 8 || (f[0] & 0x0C) != 0x08 || (f[0] & 0x40) != 0) {
++		return;                                 /* non-null data frames only */
+ 	}
+ 	uint32_t hl = ((f[1] & 3) == 3) ? 30 : 24;
++	if (f[0] & 0x80) {
++		hl += 2;                                /* QoS Control */
++		if (f[1] & 0x80) {
++			hl += 4;                            /* HT Control */
++		}
++	}
++	uint32_t hl_pad = (hl + 3u) & ~3u;          /* WCN3990 native-wifi 4-byte header alignment */
++	if (hl + 8 <= len && f[hl] == 0xAA && f[hl + 1] == 0xAA && f[hl + 2] == 0x03) {
++		/* exact header length */
++	} else if (hl_pad + 8 <= len && f[hl_pad] == 0xAA && f[hl_pad + 1] == 0xAA && f[hl_pad + 2] == 0x03) {
++		hl = hl_pad;
++	} else if ((f[1] & 0x40) != 0 && hl_pad + 16 <= len &&
++	    f[hl_pad + 8] == 0xAA && f[hl_pad + 9] == 0xAA && f[hl_pad + 10] == 0x03) {
++		hl = hl_pad + 8;                        /* unstripped 8-byte CCMP/TKIP IV */
++	} else {
++		static unsigned drop_log;
++		if (s_state >= S_4WAY && drop_log++ < 12) {
++			LOG("rx_native drop: fc=%02x %02x len=%u hl=%u b24=%02x%02x%02x%02x b28=%02x%02x%02x%02x",
++			    f[0], f[1], len, hl,
++			    f[24], f[25], f[26], f[27],
++			    len > 31 ? f[28] : 0, len > 31 ? f[29] : 0, len > 31 ? f[30] : 0, len > 31 ? f[31] : 0);
++		}
++		return;
++	}
+ 	const uint8_t *da = f + 4, *sa = (f[1] & 2) ? f + 16 : f + 10;   /* from DS: addr3 is the source */
+ 	const uint8_t *llc = f + hl;
+-	if (len < hl + 8 || llc[0] != 0xAA || llc[1] != 0xAA || llc[2] != 0x03) {
+-		return;
+-	}
+ 	uint32_t plen = len - hl - 8;
+ 	if (plen > 1600 - 0) {
+ 		return;
+@@ -7355,6 +7384,140 @@
+ 
+ #include "spes_audio_survey.inc"
+ 
++static uint32_t a05s_diag_rx_count;
++static void (*a05s_diag_prev_rx)(const uint8_t *frame, size_t length);
++
++static void
++a05s_wifi_diag_rx(const uint8_t *frame, size_t len)
++{
++	a05s_diag_rx_count++;
++	if (a05s_diag_rx_count <= 16 && len >= 14) {
++		uint16_t et = (uint16_t)((uint16_t)frame[12] << 8 | frame[13]);
++		LOG("a05s wifi diag: RX #%u len=%zu et=%04x src=%02x:%02x:%02x:%02x:%02x:%02x",
++		    a05s_diag_rx_count, len, et,
++		    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
++		if (et == 0x0800 && len >= 14 + 20 + 8 + 20) {
++			const uint8_t *ip = frame + 14;
++			if (ip[9] == 17) {
++				uint32_t ihl = (uint32_t)(ip[0] & 0x0f) * 4u;
++				if (14 + ihl + 8 + 20 <= len) {
++					const uint8_t *udp = ip + ihl;
++					uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
++					uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
++					if (sp == 67 && dp == 68) {
++						const uint8_t *bp = udp + 8;
++						LOG("a05s wifi diag: *** DHCP OFFER yiaddr=%u.%u.%u.%u ***",
++						    bp[16], bp[17], bp[18], bp[19]);
++					}
++				}
++			}
++		}
++	}
++	if (a05s_diag_prev_rx != NULL) {
++		a05s_diag_prev_rx(frame, len);
++	}
++}
++
++static uint16_t
++a05s_ip_cksum(const uint8_t *b, size_t len)
++{
++	uint32_t s = 0;
++	for (size_t i = 0; i + 1 < len; i += 2) {
++		s += (uint32_t)((uint16_t)b[i] << 8 | b[i + 1]);
++	}
++	if (len & 1) {
++		s += (uint32_t)b[len - 1] << 8;
++	}
++	while (s >> 16) {
++		s = (s & 0xFFFFu) + (s >> 16);
++	}
++	return (uint16_t)~s;
++}
++
++static void
++a05s_wifi_diag_send_dhcp_discover(void)
++{
++	static uint8_t f[14 + 20 + 8 + 256];
++	bzero(f, sizeof(f));
++	/* Ethernet broadcast */
++	memset(f, 0xFF, 6);
++	memcpy(f + 6, our_mac, 6);
++	f[12] = 0x08; f[13] = 0x00;
++	/* IPv4 0.0.0.0 -> 255.255.255.255 UDP */
++	uint8_t *ip = f + 14;
++	uint16_t iplen = 20 + 8 + 256;
++	ip[0] = 0x45; ip[2] = (uint8_t)(iplen >> 8); ip[3] = (uint8_t)iplen;
++	ip[4] = 0xA0; ip[5] = 0x57; ip[8] = 64; ip[9] = 17;
++	memset(ip + 16, 0xFF, 4);
++	uint16_t ck = a05s_ip_cksum(ip, 20);
++	ip[10] = (uint8_t)(ck >> 8); ip[11] = (uint8_t)ck;
++	/* UDP 68 -> 67 (checksum 0 = optional for IPv4 UDP) */
++	uint8_t *udp = ip + 20;
++	uint16_t udplen = 8 + 256;
++	udp[0] = 0; udp[1] = 68; udp[2] = 0; udp[3] = 67;
++	udp[4] = (uint8_t)(udplen >> 8); udp[5] = (uint8_t)udplen;
++	/* BOOTP/DHCP Discover */
++	uint8_t *bp = udp + 8;
++	bp[0] = 1; bp[1] = 1; bp[2] = 6;            /* BOOTREQUEST, Ethernet, hlen=6 */
++	bp[4] = 0xA0; bp[5] = 0x57; bp[6] = 0x12; bp[7] = 0x34;
++	bp[10] = 0x80;                              /* broadcast flag */
++	memcpy(bp + 28, our_mac, 6);
++	bp[236] = 99; bp[237] = 130; bp[238] = 83; bp[239] = 99;   /* DHCP magic cookie */
++	bp[240] = 53; bp[241] = 1; bp[242] = 1;     /* DHCP Discover */
++	bp[243] = 55; bp[244] = 3; bp[245] = 1; bp[246] = 3; bp[247] = 6;
++	bp[248] = 255;
++	bool sent = spes_wlan_transmit(f, sizeof(f));
++	LOG("a05s wifi diag: DHCP Discover transmit -> %s (tx_sent=%u tx_done=%u tx_fail=%u)",
++	    sent ? "queued" : "FAILED", tx_sent, tx_done, tx_fail);
++}
++
++static void
++a05s_wifi_diag_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	char ssid[33] = { 0 }, pass[65] = { 0 };
++	if (!PE_parse_boot_argn("a05s_wifi_ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
++		thread_terminate(current_thread());
++		return;
++	}
++	(void)PE_parse_boot_argn("a05s_wifi_pass", pass, sizeof(pass));
++	LOG("a05s wifi diag: waiting for radio + initial scan (target '%s', %s)",
++	    ssid, pass[0] ? "WPA2" : "open");
++	for (unsigned i = 0; i < 600 && (!api_ready || api_scans_done == 0); i++) {
++		IOSleep(100);
++	}
++	if (!api_ready) {
++		LOG("a05s wifi diag: radio never became ready");
++		thread_terminate(current_thread());
++		return;
++	}
++	LOG("a05s wifi diag: heard %u networks; joining '%s'...", nbss, ssid);
++	for (uint32_t i = 0; i < nbss; i++) {
++		if (bss[i].raw_ssid_len == strlen(ssid) && memcmp(bss[i].raw_ssid, ssid, bss[i].raw_ssid_len) == 0) {
++			const uint8_t *rsn = w_find_ie(bss[i].ie, bss[i].ie_len, 48);
++			LOG("a05s wifi diag: match ch=%u freq=%u rssi=%d cap=%04x rsn=%s grp=%u",
++			    bss[i].chan, bss[i].freq, bss[i].rssi, bss[i].capab,
++			    rsn ? "yes" : "no", (rsn && rsn[1] >= 8) ? rsn[7] : 0u);
++		}
++	}
++	if (spes_wlan_rx_hook != a05s_wifi_diag_rx) {
++		a05s_diag_prev_rx = spes_wlan_rx_hook;
++		spes_wlan_rx_hook = a05s_wifi_diag_rx;
++	}
++	int err = spes_wlan_join((const uint8_t *)ssid, (unsigned)strlen(ssid), NULL,
++	    pass[0] ? (const uint8_t *)pass : NULL, (unsigned)strlen(pass));
++	LOG("a05s wifi diag: join('%s') -> %d (state=%u htt_msdus=%u tx_sent=%u tx_done=%u tx_fail=%u)",
++	    ssid, err, (unsigned)s_state, htt_msdus, tx_sent, tx_done, tx_fail);
++	if (err == 0) {
++		for (int k = 0; k < 3; k++) {
++			a05s_wifi_diag_send_dhcp_discover();
++			IOSleep(2500);
++		}
++		LOG("a05s wifi diag: done (rx_up=%u diag_rx=%u tx_sent=%u tx_done=%u tx_fail=%u)",
++		    rx_up, a05s_diag_rx_count, tx_sent, tx_done, tx_fail);
++	}
++	thread_terminate(current_thread());
++}
++
+ extern "C" void spes_sta_init(void);
+ extern "C" void spes_audio_init(void);   /* SpesAudio.cpp (adsp=1) */
+ extern "C" void
+@@ -7374,6 +7537,15 @@
+ 	spes_sta_init();                            /* bsd/dev/spes_sta.c: en0 + Apple80211 for wifid (Topaz 0900) */
+ 	if (kernel_thread_start(spes_modem_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
++	}
++	if (a05s_is_platform()) {
++		char dssid[33] = { 0 };
++		if (PE_parse_boot_argn("a05s_wifi_ssid", dssid, sizeof(dssid)) && dssid[0] != '\0') {
++			thread_t dt;
++			if (kernel_thread_start(a05s_wifi_diag_thread, NULL, &dt) == KERN_SUCCESS) {
++				thread_deallocate(dt);
++			}
++		}
+ 	}
+ }
+ 
