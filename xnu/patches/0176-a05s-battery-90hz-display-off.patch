@@ -1,0 +1,814 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: A05s Port <a05s@local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 176] a05s: real SM5602+UPM6918D battery/charging, 90 Hz vsync ABI fix, pitch-black TDDI display off
+
+Hardware-verified via bare-metal hwprobe on Samsung Galaxy A05s (SM-A057G):
+- SweetBattery: read-only open-drain bitbang I2C on TLMM WEST GPIO 6/7 (QUP0 SE2)
+  and GPIO 4/5 (QUP0 SE1). Reads SM5602 @ 0x71 (SOC, mV, mA, learned full mAh;
+  CW221X @ 0x64 fallback) and UPM6918D @ 0x6b (VBUS/CHRG_STAT/PG/VBUS_GD;
+  SC89890H @ 0x6a fallback), skips clear-on-read fault registers, publishes exact
+  0..100% capacity and AdapterDetails every 5 s (default on /a05s-platform,
+  sweetbattery=0 disables).
+- SweetFramebuffer (90 Hz): fixes vsyncFired() notification payload from
+  {count, now, 0} to the iOS 16 IOMobileFramebuffer ABI {now, now, count},
+  implements selector 77 (GetCurrentAbsoluteTime), removes fLineAbs truncation
+  in armVsync(), and adds 600-frame swap-pace logging.
+- SweetFramebuffer (display off & backlight): enables DSI0 DCS 0x51 panel control
+  by default on /a05s-platform (hardware-verified 3-byte 0x39 LPM {0x51,0,0}
+  turns icnl9922cac backlight pitch black), flips VIG0 to fBlackPhys immediately
+  on lock, skips DCS 0x28/0x10 sleep-in on A05s TDDI (sweetpanel_sleep=1 opts in)
+  so Chipone touch SRAM stays alive across lock/wake, and fixes
+  AppleARMBacklight::apply(0) overwriting saved brightness before wake.
+---
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -9,12 +9,218 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" bool a05s_is_platform(void);
++
++/*
++ * Samsung Galaxy A05s (SM-A057G, SM6225) strictly read-only open-drain bitbang I2C:
++ *   - Fuel gauge bus (QUP0 SE2): TLMM WEST GPIO 6 (SDA) / GPIO 7 (SCL)
++ *     Hardware-verified SM5602 @ 0x71 (fallback CW221X @ 0x64).
++ *   - Charger bus    (QUP0 SE1): TLMM WEST GPIO 4 (SDA) / GPIO 5 (SCL)
++ *     Hardware-verified UPM6918D @ 0x6b (fallback SC89890H @ 0x6a).
++ * Never drives SDA/SCL high (output latch always 0; open-drain emulated with pull-up),
++ * never writes any fuel-gauge or charger config register, and skips clear-on-read fault
++ * registers (0x09 on UPM6918D, 0x0c on SC89890H). Original TLMM CFG is restored after
++ * every poll burst.
++ */
++#define A05S_TLMM_WEST_PA       0x00500000UL
++#define A05S_GPIO_CFG(pin)      ((vm_offset_t)(pin) * 0x1000UL)
++#define A05S_GPIO_IO(pin)       ((vm_offset_t)(pin) * 0x1000UL + 4UL)
++
++struct a05s_i2c_bus {
++	vm_offset_t tlmm;
++	uint32_t sda_pin, scl_pin;
++	uint32_t sda_saved, scl_saved;
++	bool err;
++};
++
++static inline uint32_t
++a05s_mmio_rd(vm_offset_t base, vm_offset_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return v;
++}
++
++static inline void
++a05s_mmio_wr(vm_offset_t base, vm_offset_t off, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++a05s_bb_line(vm_offset_t tlmm, uint32_t pin, uint32_t saved, bool high)
++{
++	uint32_t io = a05s_mmio_rd(tlmm, A05S_GPIO_IO(pin));
++	a05s_mmio_wr(tlmm, A05S_GPIO_IO(pin), io & ~2u);
++	uint32_t cfg = (saved & ~0x3ffu) | 3u | (high ? 0u : (1u << 9));
++	if (saved & (1u << 11)) {
++		cfg |= (1u << 12); /* khaje EGPIO enable */
++	}
++	a05s_mmio_wr(tlmm, A05S_GPIO_CFG(pin), cfg);
++}
++
++static inline bool
++a05s_bb_level(vm_offset_t tlmm, uint32_t pin)
++{
++	return (a05s_mmio_rd(tlmm, A05S_GPIO_IO(pin)) & 1u) != 0;
++}
++
++static void
++a05s_bb_scl_high(struct a05s_i2c_bus *b)
++{
++	a05s_bb_line(b->tlmm, b->scl_pin, b->scl_saved, true);
++	for (unsigned i = 0; i < 200 && !a05s_bb_level(b->tlmm, b->scl_pin); ++i) {
++		IODelay(5);
++	}
++	if (!a05s_bb_level(b->tlmm, b->scl_pin)) {
++		b->err = true;
++	}
++	IODelay(5);
++}
++
++static void
++a05s_bb_start(struct a05s_i2c_bus *b)
++{
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, true);
++	a05s_bb_scl_high(b);
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, false);
++	IODelay(5);
++	a05s_bb_line(b->tlmm, b->scl_pin, b->scl_saved, false);
++	IODelay(5);
++}
++
++static void
++a05s_bb_stop(struct a05s_i2c_bus *b)
++{
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, false);
++	IODelay(5);
++	a05s_bb_scl_high(b);
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, true);
++	IODelay(5);
++}
++
++static bool
++a05s_bb_bit(struct a05s_i2c_bus *b, bool v)
++{
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, v);
++	IODelay(5);
++	a05s_bb_scl_high(b);
++	bool r = a05s_bb_level(b->tlmm, b->sda_pin);
++	a05s_bb_line(b->tlmm, b->scl_pin, b->scl_saved, false);
++	IODelay(5);
++	return r;
++}
++
++static bool
++a05s_bb_put(struct a05s_i2c_bus *b, uint8_t v)
++{
++	for (int i = 7; i >= 0; --i) {
++		(void)a05s_bb_bit(b, ((v >> i) & 1u) != 0);
++	}
++	bool ack = !a05s_bb_bit(b, true);
++	return ack && !b->err;
++}
++
++static uint8_t
++a05s_bb_get(struct a05s_i2c_bus *b, bool more)
++{
++	uint8_t v = 0;
++	for (int i = 0; i < 8; ++i) {
++		v = (uint8_t)((v << 1) | (a05s_bb_bit(b, true) ? 1u : 0u));
++	}
++	(void)a05s_bb_bit(b, !more);
++	return v;
++}
++
++static void
++a05s_bb_recover(struct a05s_i2c_bus *b)
++{
++	a05s_bb_line(b->tlmm, b->sda_pin, b->sda_saved, true);
++	for (int i = 0; i < 9 && !a05s_bb_level(b->tlmm, b->sda_pin); ++i) {
++		a05s_bb_line(b->tlmm, b->scl_pin, b->scl_saved, false);
++		IODelay(5);
++		a05s_bb_line(b->tlmm, b->scl_pin, b->scl_saved, true);
++		IODelay(5);
++	}
++	b->err = false;
++	a05s_bb_stop(b);
++}
++
++static bool
++a05s_bb_begin(struct a05s_i2c_bus *b, vm_offset_t tlmm, uint32_t sda, uint32_t scl)
++{
++	b->tlmm = tlmm;
++	b->sda_pin = sda;
++	b->scl_pin = scl;
++	b->sda_saved = a05s_mmio_rd(tlmm, A05S_GPIO_CFG(sda));
++	b->scl_saved = a05s_mmio_rd(tlmm, A05S_GPIO_CFG(scl));
++	b->err = false;
++	a05s_bb_line(tlmm, sda, b->sda_saved, true);
++	a05s_bb_line(tlmm, scl, b->scl_saved, true);
++	IODelay(50);
++	if (!a05s_bb_level(tlmm, scl)) {
++		return false;
++	}
++	if (!a05s_bb_level(tlmm, sda)) {
++		a05s_bb_recover(b);
++	}
++	return a05s_bb_level(tlmm, scl) && a05s_bb_level(tlmm, sda);
++}
++
++static void
++a05s_bb_end(struct a05s_i2c_bus *b)
++{
++	a05s_mmio_wr(b->tlmm, A05S_GPIO_CFG(b->sda_pin), b->sda_saved);
++	a05s_mmio_wr(b->tlmm, A05S_GPIO_CFG(b->scl_pin), b->scl_saved);
++}
++
++static bool
++a05s_bb_read_reg(struct a05s_i2c_bus *b, uint8_t addr, uint8_t reg, uint8_t *out, unsigned len)
++{
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		b->err = false;
++		a05s_bb_start(b);
++		bool ok = a05s_bb_put(b, (uint8_t)(addr << 1)) && a05s_bb_put(b, reg);
++		if (ok) {
++			a05s_bb_start(b);
++			ok = a05s_bb_put(b, (uint8_t)((addr << 1) | 1u));
++		}
++		if (ok) {
++			for (unsigned i = 0; i < len; ++i) {
++				out[i] = a05s_bb_get(b, i + 1 < len);
++			}
++		}
++		a05s_bb_stop(b);
++		if (ok && !b->err) {
++			return true;
++		}
++		a05s_bb_recover(b);
++		IODelay(200);
++	}
++	return false;
++}
++
++static uint32_t
++a05s_usb_family_code(unsigned usbType)
++{
++	switch (usbType) {
++	case 1: return 0xe0004000u; /* kIOPSFamilyCodeUSBHost (SDP) */
++	case 2: return 0xe0004004u; /* kIOPSFamilyCodeUSBChargingPortDedicated (DCP) */
++	case 3: return 0xe0004005u; /* kIOPSFamilyCodeUSBChargingPortDownstream (CDP) */
++	default: return 0xe0004007u; /* kIOPSFamilyCodeUSBUnknown */
++	}
++}
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -26,12 +232,18 @@
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
+-	int fLastMode;
++	IOLock *fI2cLock;
++	vm_offset_t fTlmm;
++	bool fTimerAdded, fRunning, fReal, fA05s, fA05sHaveSample;
++	int fLastMode, fLastA05sSig, fFgKind, fChgKind;
++	unsigned fPollMs, fA05sMiss, fA05sPolls;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
++	void publishA05s(unsigned percent, unsigned mv, int ma, unsigned fullMah,
++	    bool external, bool charging, bool full, unsigned usbType);
++	bool pollA05s(void);
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+@@ -51,7 +263,13 @@
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fI2cLock = NULL;
++	fTlmm = 0;
++	fTimerAdded = fRunning = fReal = fA05s = fA05sHaveSample = false;
++	fLastA05sSig = -1;
++	fFgKind = fChgKind = 0;
++	fPollMs = 30000u;
++	fA05sMiss = fA05sPolls = 0;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -204,8 +422,266 @@
+ }
+ 
+ void
++SweetBattery::publishA05s(unsigned percent, unsigned mv, int ma, unsigned fullMah,
++    bool external, bool charging, bool full, unsigned usbType)
++{
++	if (percent > 100u) {
++		percent = 100u;
++	}
++	if (full) {
++		percent = 100u;
++	}
++	if (fullMah < 2000u || fullMah > 7000u) {
++		fullMah = 5000u;
++	}
++	unsigned rawCurMah = (fullMah * percent + 50u) / 100u;
++
++	setBatteryInstalled(true);
++	setCurrentCapacity(percent);
++	setMaxCapacity(100u);
++	setExternalConnected(external);
++	setExternalChargeCapable(external);
++	setIsCharging(charging);
++	setAtWarnLevel(false);
++	setAtCriticalLevel(false);
++	setVoltage(mv);
++	setAmperage(ma);
++	setTimeRemaining(-1);
++	setCycleCount(0);
++
++	putBool("FullyCharged", full || (external && percent == 100u));
++	putBool("AppleRawExternalConnected", external);
++	putNumber("AppleRawCurrentCapacity", rawCurMah);
++	putNumber("AppleRawMaxCapacity", fullMah);
++	putNumber("NominalChargeCapacity", fullMah);
++	putNumber("DesignCapacity", 5000u);
++	putNumber("InstantAmperage", (UInt32)ma);
++	putNumber("Temperature", 2500u);
++	putBool("SweetBatteryHardwareSampleValid", true);
++	putBool("SweetBatteryCurrentValid", true);
++	putBool("SweetBatterySOCEstimated", false);
++	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatteryFallback", false);
++	putNumber("SweetBatteryPercent", percent);
++
++	const OSSymbol *adSym = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
++	if (adSym != NULL) {
++		if (external) {
++			OSDictionary *adapter = OSDictionary::withCapacity(6);
++			if (adapter != NULL) {
++				unsigned usbMa = (usbType == 2u) ? 2000u : (usbType == 3u ? 1500u : 500u);
++				unsigned usbMv = 5000u;
++				unsigned watts = (usbMv * usbMa + 500000u) / 1000000u;
++				OSNumber *n;
++				if ((n = OSNumber::withNumber(watts, 32)) != NULL) {
++					adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
++					n->release();
++				}
++				if ((n = OSNumber::withNumber(usbMa, 32)) != NULL) {
++					adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
++					n->release();
++				}
++				if ((n = OSNumber::withNumber(usbMv, 32)) != NULL) {
++					adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
++					n->release();
++				}
++				if ((n = OSNumber::withNumber(a05s_usb_family_code(usbType), 32)) != NULL) {
++					adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
++					n->release();
++				}
++				adapter->setObject("IsWireless", kOSBooleanFalse);
++				setPSProperty(adSym, adapter);
++				adapter->release();
++			}
++		} else {
++			OSDictionary *none = OSDictionary::withCapacity(1);
++			OSNumber *n = OSNumber::withNumber(0ULL, 32);
++			if (none != NULL && n != NULL) {
++				none->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
++				setPSProperty(adSym, none);
++			}
++			OSSafeReleaseNULL(n);
++			OSSafeReleaseNULL(none);
++		}
++		adSym->release();
++	}
++
++	OSDictionary *legacy = OSDictionary::withCapacity(7);
++	if (legacy) {
++		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
++		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
++		    kIOBatteryFlagsKey};
++		UInt32 values[] = {rawCurMah, fullMah, mv, (UInt32)ma, 0,
++		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
++		    (charging ? kIOBatteryCharge : 0))};
++		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
++			OSNumber *number = OSNumber::withNumber(values[i], 32);
++			if (number) {
++				legacy->setObject(keys[i], number);
++				number->release();
++			}
++		}
++		setLegacyIOBatteryInfo(legacy);
++		legacy->release();
++	}
++	updateStatus();
++}
++
++bool
++SweetBattery::pollA05s(void)
++{
++	if (!fTlmm || !fI2cLock) {
++		return false;
++	}
++	uint8_t w[2], st = 0, r0a = 0;
++	bool fgOk = false, chgOk = false;
++	unsigned percent = 0, mv = 0, fullMah = 5000u, usbType = 0;
++	int ma = 0;
++	bool external = false, charging = false, full = false;
++	const char *fgName = "none", *chgName = "none";
++
++	IOLockLock(fI2cLock);
++
++	/* 1. Fuel Gauge on QUP0 SE2 (GPIO 6 SDA / GPIO 7 SCL) */
++	struct a05s_i2c_bus fgBus;
++	if (a05s_bb_begin(&fgBus, fTlmm, 6u, 7u)) {
++		uint16_t soc = 0, volt = 0, cur = 0, fullRaw = 0;
++		/* Try SM5602 @ 0x71 first (verified on SM-A057G) */
++		if (fFgKind != 2 &&
++		    a05s_bb_read_reg(&fgBus, 0x71, 0x05, w, 2)) {
++			soc = (uint16_t)(w[0] | ((uint16_t)w[1] << 8));
++			if (a05s_bb_read_reg(&fgBus, 0x71, 0x07, w, 2)) {
++				volt = (uint16_t)(w[0] | ((uint16_t)w[1] << 8));
++				if (a05s_bb_read_reg(&fgBus, 0x71, 0x08, w, 2)) {
++					cur = (uint16_t)(w[0] | ((uint16_t)w[1] << 8));
++					if (a05s_bb_read_reg(&fgBus, 0x71, 0x62, w, 2)) {
++						fullRaw = (uint16_t)(w[0] | ((uint16_t)w[1] << 8));
++					}
++					percent = (soc & 0x8000u) ? 0u : (((soc & 0x7fffu) + 128u) >> 8);
++					if (percent == 101u) {
++						percent = 100u;
++					}
++					mv = 1800u * (volt & 0x7fffu) / 19622u + 2700u;
++					ma = (int)((cur & 0x7fffu) * 1000u / 4088u * 2u);
++					if (cur & 0x8000u) {
++						ma = -ma;
++					}
++					fullMah = (fullRaw & 0x7fffu) * 1000u / 2048u;
++					if (percent <= 100u && mv >= 2800u && mv <= 4600u) {
++						fgOk = true;
++						fFgKind = 1;
++						fgName = "SM5602";
++					}
++				}
++			}
++		}
++		/* Fallback: CellWise CW221X @ 0x64 (second-source A05s boards) */
++		if (!fgOk && fFgKind != 1) {
++			uint8_t s[2] = {0, 0}, fw = 0;
++			if (a05s_bb_read_reg(&fgBus, 0x64, 0x02, w, 2)) {
++				uint16_t vc = (uint16_t)(((uint16_t)w[0] << 8) | w[1]);
++				if (a05s_bb_read_reg(&fgBus, 0x64, 0x04, s, 2)) {
++					(void)a05s_bb_read_reg(&fgBus, 0x64, 0xab, &fw, 1);
++					mv = (unsigned)vc * 5u / 16u;
++					percent = s[0] > 100u ? 100u : s[0];
++					if (a05s_bb_read_reg(&fgBus, 0x64, 0x0e, w, 2)) {
++						int16_t craw = (int16_t)(((uint16_t)w[0] << 8) | w[1]);
++						int64_t ua = (fw & 0xc0u) ? (int64_t)craw * 800LL :
++						    (fw ? (int64_t)craw * 3815LL / 2LL : 0LL);
++						ma = (int)(ua / 1000LL);
++					}
++					fullMah = 5000u;
++					if (mv >= 2800u && mv <= 4600u) {
++						fgOk = true;
++						fFgKind = 2;
++						fgName = "CW221X";
++					}
++				}
++			}
++		}
++	}
++	a05s_bb_end(&fgBus);
++
++	/* 2. Charger on QUP0 SE1 (GPIO 4 SDA / GPIO 5 SCL); skip clear-on-read fault regs */
++	struct a05s_i2c_bus chgBus;
++	if (a05s_bb_begin(&chgBus, fTlmm, 4u, 5u)) {
++		/* Try UPM6918D @ 0x6b first (verified on SM-A057G) */
++		if (fChgKind != 2 && a05s_bb_read_reg(&chgBus, 0x6b, 0x08, &st, 1)) {
++			bool gdOk = a05s_bb_read_reg(&chgBus, 0x6b, 0x0a, &r0a, 1);
++			unsigned vbus = (st >> 5) & 7u, chrg = (st >> 3) & 3u, pg = (st >> 2) & 1u;
++			unsigned vbusGd = gdOk ? ((r0a >> 7) & 1u) : 0u;
++			if (vbus == 7u) {
++				external = false;
++				charging = false;
++				full = false;
++				usbType = 0u;
++			} else {
++				external = (vbus >= 1u && vbus <= 6u) || (pg != 0u) || (vbusGd != 0u);
++				charging = external && (chrg == 1u || chrg == 2u);
++				full = external && (chrg == 3u);
++				usbType = (vbus == 1u) ? 1u : (vbus == 2u ? 3u :
++				    ((vbus == 3u || vbus == 5u || vbus == 6u) ? 2u : 0u));
++			}
++			chgOk = true;
++			fChgKind = 1;
++			chgName = "UPM6918D";
++		}
++		/* Fallback: SC89890H / BQ25890 @ 0x6a (second-source A05s boards) */
++		if (!chgOk && fChgKind != 1 && a05s_bb_read_reg(&chgBus, 0x6a, 0x0b, &st, 1)) {
++			unsigned vbus = (st >> 5) & 7u, chrg = (st >> 3) & 3u, pg = (st >> 2) & 1u;
++			external = (vbus >= 1u && vbus <= 6u) && (pg != 0u);
++			charging = external && (chrg == 1u || chrg == 2u);
++			full = external && (chrg == 3u);
++			usbType = (vbus == 1u) ? 1u : (vbus == 2u ? 3u :
++			    ((vbus == 3u || vbus == 5u || vbus == 6u) ? 2u : 0u));
++			chgOk = true;
++			fChgKind = 2;
++			chgName = "SC89890H";
++		}
++	}
++	a05s_bb_end(&chgBus);
++
++	IOLockUnlock(fI2cLock);
++
++	if (!fgOk) {
++		fA05sMiss++;
++		return fA05sHaveSample && fA05sMiss < 4u;
++	}
++	fA05sMiss = 0;
++	fA05sHaveSample = true;
++
++	if (percent == 0u && mv >= 3200u) {
++		percent = 1u;
++	}
++	if (!chgOk) {
++		external = (ma > 50);
++		charging = (ma > 50);
++		full = false;
++	}
++	publishA05s(percent, mv, ma, fullMah, external, charging, full, usbType);
++
++	int sig = (int)(percent | ((external ? 1u : 0u) << 8) | ((charging ? 1u : 0u) << 9) |
++	    ((full ? 1u : 0u) << 10));
++	if (sig != fLastA05sSig || (fA05sPolls % 60u) == 0u) {
++		IOLog("SWEET BATTERY: a05s %s+%s %u%% %umV %dmA full=%umAh ext=%d chg=%d full=%d st=%#x\n",
++		    fgName, chgName, full ? 100u : percent, mv, ma, fullMah,
++		    (int)external, (int)charging, (int)full, (unsigned)st);
++		fLastA05sSig = sig;
++	}
++	fA05sPolls++;
++	return true;
++}
++
++void
+ SweetBattery::poll(void)
+ {
++	if (fA05s) {
++		if (fReal && pollA05s()) {
++			return;
++		}
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -252,7 +728,7 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(self->fPollMs);
+ 	}
+ }
+ 
+@@ -262,9 +738,24 @@
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-	int real = 0;
++	fA05s = a05s_is_platform();
++	int real = fA05s ? 1 : 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (fA05s) {
++		fPollMs = 5000u;
++		unsigned ms = 0;
++		if (PE_parse_boot_argn("sweetbattery_ms", &ms, sizeof(ms)) && ms >= 1000u && ms <= 60000u) {
++			fPollMs = ms;
++		}
++		if (real == 1) {
++			fTlmm = ml_io_map(A05S_TLMM_WEST_PA, 0x10000UL);
++			fI2cLock = IOLockAlloc();
++			fReal = (fTlmm != 0 && fI2cLock != NULL);
++		}
++	} else {
++		fPollMs = 30000u;
++		fReal = real == 1 && sweet_spmi_init() == 0;
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
+@@ -273,7 +764,7 @@
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fPollMs);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+@@ -314,6 +805,10 @@
+ {
+ 	OSSafeReleaseNULL(fTimer);
+ 	OSSafeReleaseNULL(fLoop);
++	if (fI2cLock != NULL) {
++		IOLockFree(fI2cLock);
++		fI2cLock = NULL;
++	}
+ 	IOPMPowerSource::free();
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,7 @@
+ extern "C" void spes_modem_init(void);  /* iokit/Kernel/arm/SpesModem.cpp (boot-arg modem=1) */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern "C" bool a05s_is_platform(void);
+ 
+ /* SM6225 MDSS (DT qcom,mdss_mdp mdp_phys 0x5e00000), as Topaz drives it: SSPP VIG0, CTL0. */
+ #define SWEET_MDP_VIG0          0x05e05000
+@@ -97,6 +98,7 @@
+ 	kSweetFBIsMainDisplay           = 18,
+ 	kSweetFBGetDotPitch             = 28,
+ 	kSweetFBNotifications           = 72,
++	kSweetFBGetCurrentAbsoluteTime  = 77,
+ };
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+@@ -187,6 +189,10 @@
+ 	uint64_t      fDsiBufPhys;
+ 	IOLock       *fDsiLock;
+ 	uint32_t      fPanelLevel;    /* DCS 0x51 level 1..0x7ff, kept while the display is off */
++	uint32_t      fCurPanelLevel; /* last DCS 0x51 level sent to panel (0..0x7ff) */
++	bool          fPanelSleepCmd; /* send DCS 0x28/0x10 sleep-in (false on A05s TDDI by default) */
++	uint64_t      fLastSwapAbs, fPaceSumNs;
++	uint32_t      fPaceFast, fPaceMid, fPaceSlow, fPaceCount;
+ 	bool          dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len);
+ 	void          setPanelLevel(uint32_t level);
+ 	void          setPanelOn(bool on);
+@@ -340,9 +346,14 @@
+ 		}
+ 	}
+ 	{
+-		int panel = 0;
++		bool isA05s = a05s_is_platform();
++		int panel = isA05s ? 1 : 0;
+ 		PE_parse_boot_argn("sweetpanel", &panel, sizeof(panel));
+-		fPanelLevel = 0x3ff;    /* 250 nits, the level published below */
++		int sleepCmd = isA05s ? 0 : 1;
++		(void)PE_parse_boot_argn("sweetpanel_sleep", &sleepCmd, sizeof(sleepCmd));
++		fPanelSleepCmd = sleepCmd != 0;
++		fPanelLevel = isA05s ? 0x5ff : 0x3ff; /* bright default on A05s LCD */
++		fCurPanelLevel = fPanelLevel;
+ 		if (panel) {
+ 			fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+ 			/*
+@@ -526,7 +537,10 @@
+ 	uint32_t lo = sweet_bl_floor();
+ 	uint32_t panel = level == 0 ? 1 :
+ 	    lo + ((level - 1) * (0x7ff - lo) + (SWEET_BL_MAX - 1) / 2) / (SWEET_BL_MAX - 1);
+-	fFB->fPanelLevel = panel;
++	/* Preserve the last non-zero user brightness so lock fade-to-0 does not wake dim. */
++	if (level > 0) {
++		fFB->fPanelLevel = panel;
++	}
+ 	if (!fFB->fPowerOff) {
+ 		fFB->setPanelLevel(panel);
+ 	}
+@@ -656,10 +670,11 @@
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++	/* iOS 16 IOMobileFramebuffer VSync ABI: (timestamp, present_time, vbl_count). */
+ 	uint64_t values[6] = {
++		(uint32_t)now, (uint32_t)(now >> 32),
++		(uint32_t)now, (uint32_t)(now >> 32),
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+-		(uint32_t)now, (uint32_t)(now >> 32),
+-		0, 0,
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+@@ -723,9 +738,9 @@
+ AppleCLCD::armVsync(IOTimerEventSource *sender)
+ {
+ 	uint64_t now = mach_absolute_time(), next;
+-	if (fIntf != NULL && fVtotal != 0 && fLineAbs != 0) {
+-		uint32_t line = fIntf[SWEET_INTF_LINE_COUNT / 4];
+-		uint64_t left = line < fVtotal ? (uint64_t)(fVtotal - line) * fLineAbs : fFrameAbs;
++	if (fIntf != NULL && fVtotal != 0 && fFrameAbs != 0) {
++		uint32_t line = fIntf[SWEET_INTF_LINE_COUNT / 4] & 0xffffu;
++		uint64_t left = line < fVtotal ? (uint64_t)(fVtotal - line) * fFrameAbs / fVtotal : fFrameAbs;
+ 		if (left < fFrameAbs / 4) {
+ 			left += fFrameAbs;              /* this frame starts too soon to be the next one */
+ 		}
+@@ -926,6 +941,27 @@
+ 	fDirty = true;
+ 	fMissed = 0;
+ 	sweet_fb_swap_count++;
++	{
++		uint64_t swapNow = mach_absolute_time();
++		if (fLastSwapAbs != 0 && swapNow > fLastSwapAbs) {
++			uint64_t dtNs = 0;
++			absolutetime_to_nanoseconds(swapNow - fLastSwapAbs, &dtNs);
++			if (dtNs >= 3000000ull && dtNs <= 100000000ull) {
++				fPaceSumNs += dtNs;
++				if (dtNs <= 13000000ull) fPaceFast++;
++				else if (dtNs <= 19000000ull) fPaceMid++;
++				else fPaceSlow++;
++				if (++fPaceCount == 600u) {
++					uint64_t avgUs = fPaceSumNs / 600000ull;
++					uint32_t fps = avgUs ? (uint32_t)(1000000ull / avgUs) : 0;
++					IOLog("SWEET FB: pace: 90Hz=%u 60Hz=%u slow=%u (avg %llu.%01llu ms, %u fps)\n",
++					    fPaceFast, fPaceMid, fPaceSlow, avgUs / 1000ull, (avgUs % 1000ull) / 100ull, fps);
++					fPaceSumNs = 0; fPaceFast = fPaceMid = fPaceSlow = fPaceCount = 0;
++				}
++			}
++		}
++		fLastSwapAbs = swapNow;
++	}
+ 	/*
+ 	 * Direct scanout uses hardware vsync-latched CTL_FLUSH (VIG0), so wake the presenter
+ 	 * immediately on swap instead of delaying an extra full vsync period (sweetfb_imm=0 off).
+@@ -1273,7 +1309,15 @@
+ 	uint8_t hdr[4] = { 3, 0, 0x39, 0xc0 };                      /* long write, last|long */
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };
+ 	IOLockLock(fDsiLock);
++	/* Serialize against RequestPowerChange(0): never re-light backlight after power-off. */
++	if (level > 0 && fPowerOff) {
++		IOLockUnlock(fDsiLock);
++		return;
++	}
+ 	bool done = dsiSend(hdr, cmd, sizeof(cmd));
++	if (done) {
++		fCurPanelLevel = level;
++	}
+ 	IOLockUnlock(fDsiLock);
+ 	static uint32_t logs;
+ 	if (logs++ < 8 || !done) {
+@@ -1288,8 +1332,14 @@
+ void
+ AppleCLCD::rampPanelLevel(uint32_t from, uint32_t to)
+ {
++	if (from == to) {
++		return;
++	}
+ 	const uint32_t steps = 16;
+ 	for (uint32_t i = 1; i <= steps; i++) {
++		if (to > from && fPowerOff) {
++			break;
++		}
+ 		uint32_t f = from > to ? steps - i : i;    /* 0..steps, toward the brighter end */
+ 		uint32_t lo = from < to ? from : to, hi = from < to ? to : from;
+ 		uint32_t level = lo + (uint32_t)(((uint64_t)(hi - lo) * f * f) / (steps * steps));
+@@ -1305,6 +1355,21 @@
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++	uint32_t target = fPanelLevel < sweet_bl_floor() ? 0x5ffu : fPanelLevel;
++	if (!fPanelSleepCmd) {
++		/*
++		 * A05s icnl9922cac TDDI LCD: hardware-verified 3-byte DCS 0x51 = 0x0000 turns
++		 * the LED backlight 100% pitch black while keeping the TDDI touch SRAM alive
++		 * across lock/wake (no 0x10 sleep-in reset, instant wake).
++		 */
++		if (!on) {
++			setPanelLevel(0);
++		} else {
++			rampPanelLevel(1, target);
++		}
++		IOLog("SWEET FB: panel backlight %s (level %#x)\n", on ? "on" : "off", on ? target : 0u);
++		return;
++	}
+ 	uint8_t first[4] = { (uint8_t)(on ? 0x11 : 0x28), 0, 0x05, 0x80 };      /* short write, last */
+ 	uint8_t second[4] = { (uint8_t)(on ? 0x29 : 0x10), 0, 0x05, 0x80 };
+ 	bool done = true;
+@@ -1319,7 +1384,7 @@
+ 	done &= dsiSend(second, NULL, 0);
+ 	IOLockUnlock(fDsiLock);
+ 	if (on) {
+-		rampPanelLevel(1, fPanelLevel);
++		rampPanelLevel(1, target);
+ 	} else {
+ 		IOSleep(120);
+ 	}
+@@ -1502,6 +1567,10 @@
+ 		out[0] = SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
++	case kSweetFBGetCurrentAbsoluteTime:
++		out[0] = mach_absolute_time();
++		outCount = 1;
++		break;
+ 	case kSweetFBNotifications:
+ 		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
+ 			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -1527,9 +1596,9 @@
+ 				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
+ 				break;
+ 			}
+-			if (off && !fFB->fPowerOff && fFB->fDsi != NULL) {
+-				/* fade the backlight out while the last frame is still on screen */
+-				fFB->rampPanelLevel(fFB->fPanelLevel, 1);
++			if (off && !fFB->fPowerOff && fFB->fDsi != NULL && fFB->fCurPanelLevel > 1) {
++				/* fade out from live level; skips double-flash if CoreBrightness already faded to 1 */
++				fFB->rampPanelLevel(fFB->fCurPanelLevel, 1);
+ 			}
+ 			IOLockLock(fFB->fLock);
+ 			bool changed = off != fFB->fPowerOff;
+@@ -1537,6 +1606,9 @@
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				if (off && fFB->fDirect && fFB->fBlackPhys != 0 && fFB->fScanPhys != fFB->fBlackPhys) {
++					fFB->scanFrom(fFB->fBlackPhys, fFB->fRowBytes, NULL);
++				}
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
