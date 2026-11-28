@@ -22,7 +22,7 @@ jobs:
           sudo xcode-select -s "$XC"
           xcodebuild -version
           /usr/bin/clang --version
-          brew install bison flex
+          brew install bison
 
           mkdir -p research/mesa-build
           python3 -m venv research/mesa-build/venv
@@ -53,6 +53,19 @@ jobs:
       - name: Build Mesa 25.0.7 Freedreno (libOSMesa.8.dylib)
         run: |
           set -euo pipefail
+          # Ensure -D_DARWIN_C_SOURCE stays active even when flex-generated lexers (ir3_lexer.c)
+          # define _POSIX_C_SOURCE, so Darwin endian.h and dlfcn.h (Dl_info/dladdr) stay visible.
+          python3 - tools/build-spes-mesa-macos.sh <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old = "'-isysroot', '$sdk'"
+          new = "'-isysroot', '$sdk', '-D_DARWIN_C_SOURCE'"
+          if new not in s:
+              assert s.count(old) == 3, f"expected 3 occurrences, got {s.count(old)}"
+              p.write_text(s.replace(old, new))
+          PY
           bash tools/build-spes-mesa-macos.sh \
             research/deps/hackios-userland \
             research/deps/sdks/iPhoneOS16.5.sdk
