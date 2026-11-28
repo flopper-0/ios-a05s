@@ -1,0 +1,1130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: A05s Port <a05s@local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 172] a05s: dynamic FAT16/32+EROFS modem/WLAN firmware loader and WCN3990 RPM supplies
+
+Samsung Galaxy A05s (SM-A057G) splits modem and WCN3990 WLAN firmware across
+GPT "modem" (/vendor/firmware-modem), GPT "apnhlos" (/vendor/firmware_mnt),
+and GPT "super" -> logical "vendor" uncompressed EROFS (/vendor/firmware,
+including wlanmdsp.mbn, Data.msc, and wlan/qca_cld/bdwlan.bin).
+
+Replace the hardcoded Xiaomi spes FAT16 offset lookups on /a05s-platform with
+a read-only dynamic FAT16/FAT32 (with VFAT LFN) + Android LP/EROFS extent
+cache, fix spes_soc_map() to probe offset 0 on "modem", bump sweet_ufs
+part_cache from 8 to 16 slots, and vote the four PM6125 WCN3990 LDO rails
+(L8/L16/L17/L23) over the existing RPM GLINK channel when wifi=1.
+---
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -365,7 +365,7 @@
+  * spes: read-only access to other GPT partitions on LUNs 0-5 (modem firmware in
+  * modem_a, later the EFS copies). Never writes; the LUN0 GPT fence state is untouched.
+  */
+-static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[8];
++static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[16];
+ static unsigned part_cached;
+ 
+ static int
+diff --git a/iokit/Kernel/arm/SpesModem.cpp b/iokit/Kernel/arm/SpesModem.cpp
+--- a/iokit/Kernel/arm/SpesModem.cpp
++++ b/iokit/Kernel/arm/SpesModem.cpp
+@@ -26,6 +26,7 @@
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool a05s_is_platform(void);
++extern "C" int spes_rpm_kvp(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ 
+ #define LOG(fmt, ...)       IOLog("SpesModem: " fmt "\n", ##__VA_ARGS__)
+ 
+@@ -228,9 +229,17 @@
+ 	return -1;
+ }
+ 
++static int a05s_modem_file_find(const char *name);
++static uint32_t a05s_fw_size(int i);
++static bool a05s_fw_read(int i, uint64_t off, void *dst, uint64_t n);
++
+ static int64_t
+ fw_size(const char *name)
+ {
++	if (a05s_is_platform()) {
++		int fi = a05s_modem_file_find(name);
++		return fi < 0 ? -1 : (int64_t)a05s_fw_size(fi);
++	}
+ 	int i = fw_find(name);
+ 	return i < 0 ? -1 : (int64_t)fw_files[i].size;
+ }
+@@ -239,6 +248,19 @@
+ static int64_t
+ fw_read(const char *name, void *dst, uint64_t max)
+ {
++	if (a05s_is_platform()) {
++		int fi = a05s_modem_file_find(name);
++		uint32_t sz = fi < 0 ? 0u : a05s_fw_size(fi);
++		if (fi < 0 || sz > max) {
++			LOG("%s: not found on A05s firmware volumes or too big (%lld)", name, fi < 0 ? (int64_t)-1 : (int64_t)sz);
++			return -1;
++		}
++		if (!a05s_fw_read(fi, 0, dst, sz)) {
++			LOG("%s: read failed on A05s", name);
++			return -1;
++		}
++		return (int64_t)sz;
++	}
+ 	int i = fw_find(name), err;
+ 
+ 	if (i < 0 || fw_files[i].size > max) {
+@@ -2279,9 +2301,917 @@
+ 	{ "image/wlanmdsp.mbn", 0x3a3174, 609, 1 },
+ };
+ 
++/*
++ * A05s (SM-A057G): dynamic read-only firmware resolver.
++ *
++ * Unlike Xiaomi spes (one fixed FAT16 modem_a image with compile-time byte offsets),
++ * Samsung SM-A057G splits firmware across three UFS locations:
++ *   1. GPT "modem"   (/vendor/firmware-modem, FAT16/FAT32): modem.mdt, modem.bNN, image/modem_pr/...
++ *   2. GPT "apnhlos" (/vendor/firmware_mnt,   FAT16/FAT32): image/a610_zap.*, image/adsp.*, ...
++ *   3. GPT "super" -> Android LP logical "vendor" (uncompressed EROFS):
++ *        /firmware/wlanmdsp.mbn, /firmware/Data.msc, /firmware/wlan/qca_cld/bdwlan.bin
++ *
++ * Every resolved file is flattened once into coalesced (part, offset, len) extents and cached
++ * so TFTP block/seek reads and BDF transfers do zero repeated FAT/directory walks.
++ */
++#define A05S_MAX_FILES      192u
++#define A05S_MAX_EXTS       4096u
++#define A05S_FAT_WIN_SZ     16384u
++#define A05S_LP_MAX_EXTS    8u
++
++struct a05s_ext {
++	uint64_t off;
++	uint32_t len;
++};
++
++struct a05s_file {
++	char path[160];
++	char part[32];
++	uint32_t size;
++	uint32_t ext_start;
++	uint16_t ext_count;
++};
++
++struct a05s_fat {
++	bool mounted;
++	bool is_fat32;
++	char part[32];
++	uint32_t bps, spc, bpc, root_ents, root_clus, total_clusters;
++	uint64_t fat_off, fat_bytes, root_off, data_off;
++	uint64_t win_off;
++	uint32_t win_len;
++	uint8_t win[A05S_FAT_WIN_SZ];
++};
++
++struct a05s_erofs {
++	bool mounted;
++	uint32_t blksz, root_nid, meta_blkaddr;
++	uint32_t lp_next;
++	struct { uint64_t len, super_off; } lp_ext[A05S_LP_MAX_EXTS];
++};
++
++struct a05s_erofs_ino {
++	uint64_t size;
++	uint64_t inline_off;
++	uint32_t raw_blkaddr;
++	uint16_t mode;
++	uint8_t layout;
++};
++
++static struct a05s_ext a05s_exts[A05S_MAX_EXTS];
++static uint32_t a05s_ext_used;
++static struct a05s_file a05s_files[A05S_MAX_FILES];
++static uint32_t a05s_file_used;
++static struct a05s_fat a05s_fat_vols[2];
++static struct a05s_erofs a05s_vendor;
++static IOLock *a05s_fw_lock;
++static bool a05s_fw_ready;
++
++static inline uint16_t a05s_u16(const uint8_t *p)
++{
++	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static inline uint32_t a05s_u32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t a05s_u64(const uint8_t *p)
++{
++	return (uint64_t)a05s_u32(p) | ((uint64_t)a05s_u32(p + 4) << 32);
++}
++
++static inline char a05s_tolower(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
++}
++
++static int
++a05s_strcasecmp(const char *a, const char *b)
++{
++	while (*a != 0 && *b != 0) {
++		char ca = a05s_tolower(*a++), cb = a05s_tolower(*b++);
++		if (ca != cb) {
++			return (unsigned char)ca - (unsigned char)cb;
++		}
++	}
++	return (unsigned char)a05s_tolower(*a) - (unsigned char)a05s_tolower(*b);
++}
++
++static bool
++a05s_ext_push(uint32_t ext_start, uint16_t *ext_count, uint64_t off, uint32_t len)
++{
++	if (len == 0) {
++		return true;
++	}
++	if (*ext_count > 0) {
++		struct a05s_ext *prev = &a05s_exts[ext_start + *ext_count - 1u];
++		if (prev->off + prev->len == off && prev->len <= UINT32_MAX - len) {
++			prev->len += len;
++			return true;
++		}
++	}
++	if (ext_start + *ext_count >= A05S_MAX_EXTS || *ext_count == UINT16_MAX) {
++		return false;
++	}
++	a05s_exts[ext_start + *ext_count].off = off;
++	a05s_exts[ext_start + *ext_count].len = len;
++	(*ext_count)++;
++	return true;
++}
++
++/* ---------------- dynamic FAT16/FAT32 + VFAT LFN reader ---------------- */
++
++static bool
++a05s_fat_is_bpb(const uint8_t sec[512])
++{
++	if (sec[510] != 0x55u || sec[511] != 0xAAu) {
++		return false;
++	}
++	uint16_t bps = a05s_u16(sec + 11);
++	uint8_t spc = sec[13];
++	uint16_t rsvd = a05s_u16(sec + 14);
++	uint8_t nfats = sec[16];
++	uint32_t spf = a05s_u16(sec + 22) != 0 ? (uint32_t)a05s_u16(sec + 22) : a05s_u32(sec + 36);
++	uint32_t tot = a05s_u16(sec + 19) != 0 ? (uint32_t)a05s_u16(sec + 19) : a05s_u32(sec + 32);
++	if ((bps != 512u && bps != 1024u && bps != 2048u && bps != 4096u) ||
++	    spc == 0u || (spc & (spc - 1u)) != 0u || rsvd == 0u ||
++	    (nfats != 1u && nfats != 2u) || spf == 0u || tot == 0u) {
++		return false;
++	}
++	return true;
++}
++
++static bool
++a05s_fat_mount(struct a05s_fat *fs, const char *part)
++{
++	uint8_t sec[512];
++	uint64_t base = 0;
++
++	bzero(fs, sizeof(*fs));
++	strlcpy(fs->part, part, sizeof(fs->part));
++	if (sweet_ufs_read_part(part, 0, sec, sizeof(sec)) != 0) {
++		return false;
++	}
++	if (!a05s_fat_is_bpb(sec)) {
++		if (sec[510] != 0x55u || sec[511] != 0xAAu) {
++			return false;
++		}
++		bool found = false;
++		for (unsigned i = 0; i < 4u; i++) {
++			const uint8_t *pe = sec + 446u + i * 16u;
++			uint32_t lba = a05s_u32(pe + 8), len = a05s_u32(pe + 12);
++			if (pe[4] != 0u && lba != 0u && len != 0u) {
++				base = (uint64_t)lba * 512ull;
++				if (sweet_ufs_read_part(part, base, sec, sizeof(sec)) == 0 && a05s_fat_is_bpb(sec)) {
++					found = true;
++					break;
++				}
++			}
++		}
++		if (!found) {
++			return false;
++		}
++	}
++	uint32_t bps = a05s_u16(sec + 11);
++	uint32_t spc = sec[13];
++	uint32_t rsvd = a05s_u16(sec + 14);
++	uint32_t nfats = sec[16];
++	uint32_t root_ents = a05s_u16(sec + 17);
++	uint32_t spf16 = a05s_u16(sec + 22);
++	uint32_t spf = spf16 != 0u ? spf16 : a05s_u32(sec + 36);
++	uint32_t tot = a05s_u16(sec + 19) != 0 ? (uint32_t)a05s_u16(sec + 19) : a05s_u32(sec + 32);
++	uint64_t root_secs = ((uint64_t)root_ents * 32ull + bps - 1ull) / bps;
++	uint64_t meta_secs = (uint64_t)rsvd + (uint64_t)nfats * spf + root_secs;
++	if ((uint64_t)tot <= meta_secs) {
++		return false;
++	}
++	uint64_t total_clusters = ((uint64_t)tot - meta_secs) / spc;
++	bool is_fat32 = (root_ents == 0u || spf16 == 0u || total_clusters >= 65525ull);
++	if (!is_fat32 && total_clusters < 4085ull) {
++		return false;                           /* FAT12 not expected on modem volumes */
++	}
++	uint32_t bpc = bps * spc;
++	if (bpc < 512u || bpc > 131072u) {
++		return false;
++	}
++	fs->is_fat32 = is_fat32;
++	fs->bps = bps;
++	fs->spc = spc;
++	fs->bpc = bpc;
++	fs->root_ents = root_ents;
++	fs->root_clus = is_fat32 ? (a05s_u32(sec + 44) & 0x0FFFFFFFu) : 0u;
++	fs->total_clusters = (uint32_t)MIN(total_clusters, 0x0FFFFFF0ull);
++	fs->fat_off = base + (uint64_t)rsvd * bps;
++	fs->fat_bytes = (uint64_t)spf * bps;
++	fs->root_off = fs->fat_off + (uint64_t)nfats * fs->fat_bytes;
++	fs->data_off = fs->root_off + root_secs * bps;
++	fs->win_len = 0;
++	fs->mounted = true;
++	return true;
++}
++
++static uint32_t
++a05s_fat_next(struct a05s_fat *fs, uint32_t clus)
++{
++	if (clus < 2u || clus >= fs->total_clusters + 2u) {
++		return 0u;
++	}
++	uint32_t esz = fs->is_fat32 ? 4u : 2u;
++	uint64_t rel = (uint64_t)clus * esz;
++	if (rel + esz > fs->fat_bytes) {
++		return 0u;
++	}
++	if (fs->win_len == 0u || rel < fs->win_off || rel + esz > fs->win_off + fs->win_len) {
++		uint64_t woff = rel & ~((uint64_t)A05S_FAT_WIN_SZ - 1ull);
++		uint32_t wlen = (uint32_t)MIN((uint64_t)A05S_FAT_WIN_SZ, fs->fat_bytes - woff);
++		if (sweet_ufs_read_part(fs->part, fs->fat_off + woff, fs->win, wlen) != 0) {
++			fs->win_len = 0;
++			return 0u;
++		}
++		fs->win_off = woff;
++		fs->win_len = wlen;
++	}
++	const uint8_t *p = fs->win + (rel - fs->win_off);
++	if (fs->is_fat32) {
++		uint32_t v = a05s_u32(p) & 0x0FFFFFFFu;
++		return (v >= 0x0FFFFFF8u || v < 2u) ? 0u : v;
++	}
++	uint16_t v = a05s_u16(p);
++	return (v >= 0xFFF8u || v < 2u) ? 0u : (uint32_t)v;
++}
++
++static void
++a05s_fat_format_83(const uint8_t raw[11], char out[16])
++{
++	unsigned n = 0;
++	int base_end = 7, ext_end = 10;
++	while (base_end >= 0 && raw[base_end] == ' ') {
++		base_end--;
++	}
++	while (ext_end >= 8 && raw[ext_end] == ' ') {
++		ext_end--;
++	}
++	for (int i = 0; i <= base_end; i++) {
++		uint8_t c = (i == 0 && raw[0] == 0x05u) ? 0xE5u : raw[i];
++		out[n++] = (char)c;
++	}
++	if (ext_end >= 8) {
++		out[n++] = '.';
++		for (int i = 8; i <= ext_end; i++) {
++			out[n++] = (char)raw[i];
++		}
++	}
++	out[n] = '\0';
++}
++
++struct a05s_lfn_state {
++	char buf[261];
++	uint8_t csum, expect;
++	bool valid;
++};
++
++static bool
++a05s_fat_scan_chunk(const struct a05s_fat *fs, const uint8_t *buf, uint32_t chunk,
++    const char *comp, struct a05s_lfn_state *ls,
++    uint32_t *out_clus, uint32_t *out_size, bool *out_is_dir, bool *out_eod)
++{
++	static const uint8_t lfn_offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	for (uint32_t off = 0; off + 32u <= chunk; off += 32u) {
++		const uint8_t *e = buf + off;
++		if (e[0] == 0x00u) {
++			*out_eod = true;
++			return false;
++		}
++		if (e[0] == 0xE5u) {
++			ls->valid = false;
++			continue;
++		}
++		if ((e[11] & 0x3Fu) == 0x0Fu) {
++			uint8_t seq = e[0] & 0x1Fu;
++			bool last = (e[0] & 0x40u) != 0u;
++			if (seq < 1u || seq > 20u) {
++				ls->valid = false;
++				continue;
++			}
++			if (last) {
++				bzero(ls->buf, sizeof(ls->buf));
++				ls->csum = e[13];
++				ls->expect = seq;
++				ls->valid = true;
++			} else if (!ls->valid || e[13] != ls->csum || seq != ls->expect) {
++				ls->valid = false;
++				continue;
++			}
++			for (unsigned k = 0; k < 13u; k++) {
++				uint16_t ch = a05s_u16(e + lfn_offs[k]);
++				ls->buf[(seq - 1u) * 13u + k] = (ch == 0u || ch == 0xFFFFu) ? '\0' :
++				    (ch < 0x80u ? (char)ch : '?');
++			}
++			ls->buf[260] = '\0';
++			ls->expect = (uint8_t)(seq - 1u);
++			continue;
++		}
++		if ((e[11] & 0x08u) != 0u) {
++			ls->valid = false;
++			continue;
++		}
++		uint8_t sum = 0;
++		for (unsigned k = 0; k < 11u; k++) {
++			sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + e[k]);
++		}
++		char sfn[16];
++		a05s_fat_format_83(e, sfn);
++		bool match = (ls->valid && ls->expect == 0u && ls->csum == sum &&
++		    a05s_strcasecmp(ls->buf, comp) == 0) || a05s_strcasecmp(sfn, comp) == 0;
++		ls->valid = false;
++		if (match) {
++			uint32_t hi = fs->is_fat32 ? ((uint32_t)a05s_u16(e + 20) << 16) : 0u;
++			*out_clus = (hi | a05s_u16(e + 26)) & 0x0FFFFFFFu;
++			*out_size = a05s_u32(e + 28);
++			*out_is_dir = (e[11] & 0x10u) != 0u;
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++a05s_fat_dir_find(struct a05s_fat *fs, uint32_t dir_clus, const char *comp,
++    uint32_t *out_clus, uint32_t *out_size, bool *out_is_dir)
++{
++	uint8_t *buf = (uint8_t *)IOMalloc(4096);
++	struct a05s_lfn_state ls;
++	bool found = false, eod = false;
++
++	if (buf == NULL) {
++		return false;
++	}
++	bzero(&ls, sizeof(ls));
++	if (!fs->is_fat32 && dir_clus == 0u) {
++		uint64_t total = (uint64_t)fs->root_ents * 32ull;
++		for (uint64_t pos = 0; pos < total && !found && !eod; pos += 4096u) {
++			uint32_t chunk = (uint32_t)MIN(4096ull, total - pos);
++			if (sweet_ufs_read_part(fs->part, fs->root_off + pos, buf, chunk) != 0) {
++				break;
++			}
++			found = a05s_fat_scan_chunk(fs, buf, chunk, comp, &ls, out_clus, out_size, out_is_dir, &eod);
++		}
++	} else {
++		uint32_t clus = dir_clus;
++		for (unsigned steps = 0; steps < 2048u && clus >= 2u && !found && !eod; steps++) {
++			uint64_t cbase = fs->data_off + (uint64_t)(clus - 2u) * fs->bpc;
++			for (uint32_t pos = 0; pos < fs->bpc && !found && !eod; pos += 4096u) {
++				uint32_t chunk = MIN(4096u, fs->bpc - pos);
++				if (sweet_ufs_read_part(fs->part, cbase + pos, buf, chunk) != 0) {
++					eod = true;
++					break;
++				}
++				found = a05s_fat_scan_chunk(fs, buf, chunk, comp, &ls, out_clus, out_size, out_is_dir, &eod);
++			}
++			if (!found && !eod) {
++				clus = a05s_fat_next(fs, clus);
++			}
++		}
++	}
++	IOFree(buf, 4096);
++	return found;
++}
++
++static bool
++a05s_fat_lookup(struct a05s_fat *fs, const char *relpath, struct a05s_file *out)
++{
++	if (!fs->mounted || relpath == NULL) {
++		return false;
++	}
++	uint32_t cur_clus = fs->is_fat32 ? fs->root_clus : 0u;
++	uint32_t size = 0;
++	bool is_dir = true;
++	const char *p = relpath;
++
++	while (*p == '/') {
++		p++;
++	}
++	if (*p == '\0') {
++		return false;
++	}
++	while (*p != '\0') {
++		char comp[128];
++		size_t n = 0;
++		while (*p != '\0' && *p != '/') {
++			if (n + 1u < sizeof(comp)) {
++				comp[n++] = *p;
++			}
++			p++;
++		}
++		comp[n] = '\0';
++		while (*p == '/') {
++			p++;
++		}
++		if (n == 0u || !is_dir || strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
++			return false;
++		}
++		if (!a05s_fat_dir_find(fs, cur_clus, comp, &cur_clus, &size, &is_dir)) {
++			return false;
++		}
++	}
++	if (is_dir) {
++		return false;
++	}
++	uint32_t ext_start = a05s_ext_used;
++	uint16_t ext_count = 0;
++	uint32_t rem = size, clus = cur_clus;
++	for (unsigned steps = 0; rem > 0u; steps++) {
++		if (steps >= 65536u || clus < 2u || clus >= fs->total_clusters + 2u) {
++			return false;
++		}
++		uint64_t coff = fs->data_off + (uint64_t)(clus - 2u) * fs->bpc;
++		uint32_t take = MIN(rem, fs->bpc);
++		if (!a05s_ext_push(ext_start, &ext_count, coff, take)) {
++			return false;
++		}
++		rem -= take;
++		if (rem > 0u) {
++			clus = a05s_fat_next(fs, clus);
++		}
++	}
++	strlcpy(out->part, fs->part, sizeof(out->part));
++	out->size = size;
++	out->ext_start = ext_start;
++	out->ext_count = ext_count;
++	a05s_ext_used = ext_start + ext_count;
++	return true;
++}
++
++/* ---------------- Android LP ("super" -> "vendor") + uncompressed EROFS ---------------- */
++
++static bool
++a05s_vendor_read(uint64_t voff, void *dst, uint64_t len)
++{
++	uint64_t base = 0, done = 0;
++	for (uint32_t i = 0; i < a05s_vendor.lp_next && done < len; i++) {
++		uint64_t el = a05s_vendor.lp_ext[i].len;
++		if (voff + done < base + el) {
++			uint64_t in = voff + done - base;
++			uint64_t take = MIN(el - in, len - done);
++			if (sweet_ufs_read_part("super", a05s_vendor.lp_ext[i].super_off + in,
++			    (uint8_t *)dst + done, take) != 0) {
++				return false;
++			}
++			done += take;
++		}
++		base += el;
++	}
++	return done == len;
++}
++
++static bool
++a05s_vendor_push_range(uint32_t ext_start, uint16_t *ext_count, uint64_t voff, uint32_t len)
++{
++	uint64_t base = 0, done = 0;
++	for (uint32_t i = 0; i < a05s_vendor.lp_next && done < len; i++) {
++		uint64_t el = a05s_vendor.lp_ext[i].len;
++		if (voff + done < base + el) {
++			uint64_t in = voff + done - base;
++			uint32_t take = (uint32_t)MIN(el - in, (uint64_t)(len - done));
++			if (!a05s_ext_push(ext_start, ext_count, a05s_vendor.lp_ext[i].super_off + in, take)) {
++				return false;
++			}
++			done += take;
++		}
++		base += el;
++	}
++	return done == len;
++}
++
++static bool
++a05s_vendor_mount(void)
++{
++	uint8_t *pg = (uint8_t *)IOMalloc(4096);
++	uint8_t *tbl = NULL;
++	uint32_t tables_sz = 0;
++	bool ok = false;
++
++	bzero(&a05s_vendor, sizeof(a05s_vendor));
++	if (pg == NULL) {
++		return false;
++	}
++	/* Android LP geometry at super+0x1000 (backup 0x2000), metadata slot 0 at super+0x3000 */
++	if ((sweet_ufs_read_part("super", 0x1000, pg, 4096) != 0 || a05s_u32(pg) != 0x616c4467u) &&
++	    (sweet_ufs_read_part("super", 0x2000, pg, 4096) != 0 || a05s_u32(pg) != 0x616c4467u)) {
++		goto out;
++	}
++	if (sweet_ufs_read_part("super", 0x3000, pg, 4096) != 0 || a05s_u32(pg) != 0x414C5030u) {
++		goto out;
++	}
++	{
++		uint32_t h_sz = a05s_u32(pg + 8);
++		tables_sz = a05s_u32(pg + 44);
++		uint32_t p_off = a05s_u32(pg + 80), p_num = a05s_u32(pg + 84), p_esz = a05s_u32(pg + 88);
++		uint32_t e_off = a05s_u32(pg + 92), e_num = a05s_u32(pg + 96), e_esz = a05s_u32(pg + 100);
++		if (h_sz < 128u || h_sz > 4096u || tables_sz == 0u || tables_sz > 65536u ||
++		    p_esz < 52u || e_esz < 24u ||
++		    (uint64_t)p_off + (uint64_t)p_num * p_esz > tables_sz ||
++		    (uint64_t)e_off + (uint64_t)e_num * e_esz > tables_sz) {
++			goto out;
++		}
++		tbl = (uint8_t *)IOMalloc(tables_sz);
++		if (tbl == NULL || sweet_ufs_read_part("super", 0x3000ull + h_sz, tbl, tables_sz) != 0) {
++			goto out;
++		}
++		int match = -1;
++		for (uint32_t pass = 0; pass < 2u && match < 0; pass++) {
++			const char *want = (pass == 0u) ? "vendor" : "vendor_a";
++			for (uint32_t i = 0; i < p_num; i++) {
++				const uint8_t *pe = tbl + p_off + i * p_esz;
++				char name[37];
++				memcpy(name, pe, 36);
++				name[36] = '\0';
++				if (strcmp(name, want) == 0) {
++					match = (int)i;
++					break;
++				}
++			}
++		}
++		if (match < 0) {
++			goto out;
++		}
++		const uint8_t *pe = tbl + p_off + (uint32_t)match * p_esz;
++		uint32_t first_ext = a05s_u32(pe + 40), num_ext = a05s_u32(pe + 44);
++		if (num_ext == 0u || num_ext > A05S_LP_MAX_EXTS || first_ext + num_ext > e_num) {
++			goto out;
++		}
++		for (uint32_t j = 0; j < num_ext; j++) {
++			const uint8_t *ee = tbl + e_off + (first_ext + j) * e_esz;
++			uint64_t nsec = a05s_u64(ee + 0);
++			uint32_t ttype = a05s_u32(ee + 8);
++			uint64_t psec = a05s_u64(ee + 12);
++			if (ttype != 0u) {              /* require LP_TARGET_TYPE_LINEAR */
++				goto out;
++			}
++			a05s_vendor.lp_ext[j].len = nsec * 512ull;
++			a05s_vendor.lp_ext[j].super_off = psec * 512ull;
++		}
++		a05s_vendor.lp_next = num_ext;
++	}
++	/* EROFS superblock at vendor+1024 */
++	if (!a05s_vendor_read(1024, pg, 128) || a05s_u32(pg) != 0xE0F5E1E2u) {
++		goto out;
++	}
++	{
++		uint8_t bits = pg[12];
++		if (bits < 9u || bits > 16u) {
++			goto out;
++		}
++		a05s_vendor.blksz = 1u << bits;
++		a05s_vendor.root_nid = a05s_u16(pg + 14);
++		a05s_vendor.meta_blkaddr = a05s_u32(pg + 40);
++		a05s_vendor.mounted = true;
++		ok = true;
++	}
++out:
++	if (tbl != NULL) {
++		IOFree(tbl, tables_sz);
++	}
++	IOFree(pg, 4096);
++	return ok;
++}
++
++static bool
++a05s_erofs_read_inode(uint64_t nid, struct a05s_erofs_ino *ino)
++{
++	uint8_t hdr[64];
++	uint64_t ioff = (uint64_t)a05s_vendor.meta_blkaddr * a05s_vendor.blksz + nid * 32ull;
++	if (!a05s_vendor_read(ioff, hdr, 32u)) {
++		return false;
++	}
++	uint16_t fmt = a05s_u16(hdr + 0);
++	uint8_t ver = (uint8_t)(fmt & 1u);
++	uint8_t layout = (uint8_t)((fmt >> 1) & 7u);
++	if (layout != 0u && layout != 2u) {         /* FLAT_PLAIN or FLAT_INLINE only */
++		return false;
++	}
++	if (ver == 1u && !a05s_vendor_read(ioff + 32ull, hdr + 32, 32u)) {
++		return false;
++	}
++	uint16_t xicnt = a05s_u16(hdr + 2);
++	uint32_t xsz = (xicnt == 0u) ? 0u : (12u + (uint32_t)(xicnt - 1u) * 4u);
++	ino->mode = a05s_u16(hdr + 4);
++	ino->layout = layout;
++	if (ver == 0u) {
++		ino->size = a05s_u32(hdr + 8);
++		ino->raw_blkaddr = a05s_u32(hdr + 16);
++		ino->inline_off = ioff + 32ull + xsz;
++	} else {
++		ino->size = a05s_u64(hdr + 8);
++		ino->raw_blkaddr = a05s_u32(hdr + 16);
++		ino->inline_off = ioff + 64ull + xsz;
++	}
++	return true;
++}
++
++static bool
++a05s_erofs_read_block(const struct a05s_erofs_ino *ino, uint64_t blk_idx, uint8_t *dst, uint32_t len)
++{
++	uint32_t blksz = a05s_vendor.blksz;
++	uint64_t nfull = ino->size / blksz;
++	if (ino->layout == 2u && blk_idx == nfull) {
++		return a05s_vendor_read(ino->inline_off, dst, len);
++	}
++	return a05s_vendor_read(((uint64_t)ino->raw_blkaddr + blk_idx) * blksz, dst, len);
++}
++
++static bool
++a05s_erofs_dir_find(const struct a05s_erofs_ino *dir, const char *comp, uint64_t *out_nid)
++{
++	uint32_t blksz = a05s_vendor.blksz;
++	uint8_t *blk = (uint8_t *)IOMalloc(blksz);
++	bool found = false;
++
++	if (blk == NULL) {
++		return false;
++	}
++	uint64_t max_pos = MIN(dir->size, (uint64_t)blksz * 256ull);
++	for (uint64_t pos = 0; pos < max_pos && !found; pos += blksz) {
++		uint32_t blen = (uint32_t)MIN((uint64_t)blksz, dir->size - pos);
++		if (blen < 12u || !a05s_erofs_read_block(dir, pos / blksz, blk, blen)) {
++			break;
++		}
++		uint16_t nameoff0 = a05s_u16(blk + 8);
++		if (nameoff0 < 12u || nameoff0 > blen || (nameoff0 % 12u) != 0u) {
++			break;
++		}
++		uint32_t ndir = nameoff0 / 12u;
++		for (uint32_t i = 0; i < ndir; i++) {
++			uint16_t noff = a05s_u16(blk + i * 12u + 8u);
++			uint16_t next_off = (i + 1u < ndir) ? a05s_u16(blk + (i + 1u) * 12u + 8u) : (uint16_t)blen;
++			if (noff >= next_off || next_off > blen) {
++				continue;
++			}
++			uint32_t nlen = (uint32_t)(next_off - noff);
++			while (nlen > 0u && blk[noff + nlen - 1u] == 0u) {
++				nlen--;
++			}
++			if (nlen == 0u || nlen >= 128u) {
++				continue;
++			}
++			char name[128];
++			memcpy(name, blk + noff, nlen);
++			name[nlen] = '\0';
++			if (a05s_strcasecmp(name, comp) == 0) {
++				*out_nid = a05s_u64(blk + i * 12u);
++				found = true;
++				break;
++			}
++		}
++	}
++	IOFree(blk, blksz);
++	return found;
++}
++
++static bool
++a05s_erofs_lookup(const char *relpath, struct a05s_file *out)
++{
++	if (!a05s_vendor.mounted || relpath == NULL) {
++		return false;
++	}
++	struct a05s_erofs_ino cur;
++	if (!a05s_erofs_read_inode(a05s_vendor.root_nid, &cur)) {
++		return false;
++	}
++	const char *p = relpath;
++	while (*p == '/') {
++		p++;
++	}
++	if (*p == '\0') {
++		return false;
++	}
++	while (*p != '\0') {
++		char comp[128];
++		size_t n = 0;
++		while (*p != '\0' && *p != '/') {
++			if (n + 1u < sizeof(comp)) {
++				comp[n++] = *p;
++			}
++			p++;
++		}
++		comp[n] = '\0';
++		while (*p == '/') {
++			p++;
++		}
++		if (n == 0u || (cur.mode & 0xF000u) != 0x4000u ||
++		    strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
++			return false;
++		}
++		uint64_t child_nid = 0;
++		if (!a05s_erofs_dir_find(&cur, comp, &child_nid) ||
++		    !a05s_erofs_read_inode(child_nid, &cur)) {
++			return false;
++		}
++	}
++	if ((cur.mode & 0xF000u) != 0x8000u || cur.size > 0x20000000ull) {  /* regular file only */
++		return false;
++	}
++	uint32_t ext_start = a05s_ext_used;
++	uint16_t ext_count = 0;
++	uint32_t blksz = a05s_vendor.blksz;
++	uint32_t sz = (uint32_t)cur.size;
++	if (cur.layout == 0u) {
++		if (sz > 0u && !a05s_vendor_push_range(ext_start, &ext_count,
++		    (uint64_t)cur.raw_blkaddr * blksz, sz)) {
++			return false;
++		}
++	} else {
++		uint32_t full = (sz / blksz) * blksz;
++		uint32_t rem = sz % blksz;
++		if (full > 0u && !a05s_vendor_push_range(ext_start, &ext_count,
++		    (uint64_t)cur.raw_blkaddr * blksz, full)) {
++			return false;
++		}
++		if (rem > 0u && !a05s_vendor_push_range(ext_start, &ext_count, cur.inline_off, rem)) {
++			return false;
++		}
++	}
++	strlcpy(out->part, "super", sizeof(out->part));
++	out->size = sz;
++	out->ext_start = ext_start;
++	out->ext_count = ext_count;
++	a05s_ext_used = ext_start + ext_count;
++	return true;
++}
++
++/* ---------------- unified A05s firmware init / resolve / read ---------------- */
++
++static void
++a05s_fw_init(void)
++{
++	if (a05s_fw_ready) {
++		return;
++	}
++	a05s_fw_lock = IOLockAlloc();
++	const char *alt = (strcmp(fw_part, "apnhlos") == 0) ? "modem" : "apnhlos";
++	(void)a05s_fat_mount(&a05s_fat_vols[0], fw_part);
++	(void)a05s_fat_mount(&a05s_fat_vols[1], alt);
++	(void)a05s_vendor_mount();
++	a05s_fw_ready = true;
++	LOG("a05s fw: %s=%s(%uB) %s=%s(%uB) super/vendor=%s(root=%u)",
++	    fw_part, a05s_fat_vols[0].mounted ? (a05s_fat_vols[0].is_fat32 ? "FAT32" : "FAT16") : "none",
++	    a05s_fat_vols[0].bpc,
++	    alt, a05s_fat_vols[1].mounted ? (a05s_fat_vols[1].is_fat32 ? "FAT32" : "FAT16") : "none",
++	    a05s_fat_vols[1].bpc,
++	    a05s_vendor.mounted ? "EROFS" : "none", a05s_vendor.root_nid);
++}
++
++static bool
++a05s_fw_try_erofs_sub(const char *sub, struct a05s_file *out)
++{
++	char ep[160];
++	snprintf(ep, sizeof(ep), "firmware/%s", sub);
++	if (a05s_erofs_lookup(ep, out)) {
++		return true;
++	}
++	snprintf(ep, sizeof(ep), "firmware/wlan/qca_cld/%s", sub);
++	if (a05s_erofs_lookup(ep, out)) {
++		return true;
++	}
++	return false;
++}
++
++static int
++a05s_fw_find(const char *path)
++{
++	if (path == NULL || path[0] == '\0' || !a05s_fw_ready) {
++		return -1;
++	}
++	if (a05s_fw_lock != NULL) {
++		IOLockLock(a05s_fw_lock);
++	}
++	for (uint32_t i = 0; i < a05s_file_used; i++) {
++		if (a05s_strcasecmp(a05s_files[i].path, path) == 0) {
++			if (a05s_fw_lock != NULL) {
++				IOLockUnlock(a05s_fw_lock);
++			}
++			return (int)i;
++		}
++	}
++	if (a05s_file_used >= A05S_MAX_FILES) {
++		if (a05s_fw_lock != NULL) {
++			IOLockUnlock(a05s_fw_lock);
++		}
++		return -1;
++	}
++	struct a05s_file cand;
++	bzero(&cand, sizeof(cand));
++	bool ok = false;
++	char alt_path[160];
++
++	if (strncmp(path, "vendor/", 7) == 0) {
++		/* TFTP /readonly/vendor/firmware/... -> /vendor/firmware (EROFS) first */
++		const char *rest = path + 7;
++		ok = a05s_fw_try_erofs_sub(rest, &cand);
++		if (!ok) {
++			snprintf(alt_path, sizeof(alt_path), "image/%s", rest);
++			ok = a05s_fat_lookup(&a05s_fat_vols[0], alt_path, &cand) ||
++			    a05s_fat_lookup(&a05s_fat_vols[1], alt_path, &cand) ||
++			    a05s_fat_lookup(&a05s_fat_vols[0], rest, &cand) ||
++			    a05s_fat_lookup(&a05s_fat_vols[1], rest, &cand);
++		}
++	} else if (strncmp(path, "apnhlos/", 8) == 0) {
++		/* TFTP /readonly/vendor/firmware_mnt/image/... -> apnhlos first */
++		const char *rest = path + 8;
++		snprintf(alt_path, sizeof(alt_path), "image/%s", rest);
++		ok = a05s_fat_lookup(&a05s_fat_vols[1], alt_path, &cand) ||
++		    a05s_fat_lookup(&a05s_fat_vols[0], alt_path, &cand) ||
++		    a05s_fw_try_erofs_sub(rest, &cand);
++	} else if (a05s_strcasecmp(path, "image/bdwlan.bin") == 0) {
++		/* Samsung SM-A057G ships its calibrated WCN3990 BDF in vendor EROFS */
++		ok = a05s_erofs_lookup("firmware/wlan/qca_cld/bdwlan.bin", &cand) ||
++		    a05s_fat_lookup(&a05s_fat_vols[0], path, &cand) ||
++		    a05s_fat_lookup(&a05s_fat_vols[1], path, &cand) ||
++		    a05s_erofs_lookup("firmware/bdwlan.bin", &cand);
++	} else {
++		const char *sub = (strncmp(path, "image/", 6) == 0) ? (path + 6) : path;
++		ok = a05s_fat_lookup(&a05s_fat_vols[0], path, &cand) ||
++		    a05s_fat_lookup(&a05s_fat_vols[1], path, &cand) ||
++		    a05s_fw_try_erofs_sub(sub, &cand);
++	}
++	int idx = -1;
++	if (ok) {
++		strlcpy(cand.path, path, sizeof(cand.path));
++		idx = (int)a05s_file_used++;
++		a05s_files[idx] = cand;
++		LOG("a05s fw: %s -> %s (%u B, %u ext)", cand.path, cand.part, cand.size, cand.ext_count);
++	}
++	if (a05s_fw_lock != NULL) {
++		IOLockUnlock(a05s_fw_lock);
++	}
++	return idx;
++}
++
++static uint32_t
++a05s_fw_size(int i)
++{
++	if (i < 0 || (uint32_t)i >= a05s_file_used) {
++		return 0;
++	}
++	return a05s_files[i].size;
++}
++
++static bool
++a05s_fw_read(int i, uint64_t off, void *dst, uint64_t n)
++{
++	if (i < 0 || (uint32_t)i >= a05s_file_used) {
++		return false;
++	}
++	const struct a05s_file *f = &a05s_files[i];
++	if (off > f->size || n > f->size - off) {
++		return false;
++	}
++	uint64_t base = 0, done = 0;
++	for (uint32_t k = 0; k < f->ext_count && done < n; k++) {
++		uint64_t eo = a05s_exts[f->ext_start + k].off;
++		uint32_t el = a05s_exts[f->ext_start + k].len;
++		if (off + done < base + el) {
++			uint64_t in = off + done - base;
++			uint64_t take = MIN((uint64_t)el - in, n - done);
++			if (sweet_ufs_read_part(f->part, eo + in, (uint8_t *)dst + done, take) != 0) {
++				return false;
++			}
++			done += take;
++		}
++		base += el;
++	}
++	return done == n;
++}
++
++static int
++a05s_modem_file_find(const char *name)
++{
++	char img[80];
++	snprintf(img, sizeof(img), "image/%s", name);
++	int fi = a05s_fw_find(img);
++	if (fi < 0) {
++		fi = a05s_fw_find(name);
++	}
++	return fi;
++}
++
++static uint32_t
++fw_all_size(int i)
++{
++	if (a05s_is_platform()) {
++		return a05s_fw_size(i);
++	}
++	return i >= 0 ? fw_all[i].size : 0u;
++}
++
+ static int
+ fw_all_find(const char *path)
+ {
++	if (a05s_is_platform()) {
++		return a05s_fw_find(path);
++	}
+ 	for (unsigned i = 0; i < sizeof(fw_all) / sizeof(fw_all[0]); i++) {
+ 		if (strcmp(fw_all[i].path, path) == 0) {
+ 			return (int)i;
+@@ -2294,6 +3224,9 @@
+ static bool
+ fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
+ {
++	if (a05s_is_platform()) {
++		return a05s_fw_read(i, off, dst, n);
++	}
+ 	uint64_t base = 0, done = 0;
+ 	for (unsigned k = 0; k < fw_all[i].next && done < n; k++) {
+ 		uint32_t eo = fw_ext[fw_all[i].ext + k].off, el = fw_ext[fw_all[i].ext + k].len;
+@@ -2588,7 +3521,13 @@
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		if (strncmp(path, pre[i], strlen(pre[i])) == 0) {
+ 			rest = path + strlen(pre[i]);
+-			strlcpy(out, "image/", max);
++			if (a05s_is_platform() && i == 2u) {
++				strlcpy(out, "vendor/", max);
++			} else if (a05s_is_platform() && i == 1u) {
++				strlcpy(out, "apnhlos/", max);
++			} else {
++				strlcpy(out, "image/", max);
++			}
+ 			break;
+ 		}
+ 	}
+@@ -2702,7 +3641,7 @@
+ 			tftp_close(s);
+ 			return;
+ 		}
+-		s->size = fw_all[s->fi].size;
++		s->size = fw_all_size(s->fi);
+ 		LOG("t=%u ms: tftp RRQ %s seek %u rsize %u blk %u w %u (%llu B)", g_ms, path, s->seek, s->rsize, s->blk, s->wsize, s->size);
+ 	}
+ 	if (!opts) {
+@@ -3129,7 +4068,7 @@
+ 		LOG("wlfw: no board data file");
+ 		return;
+ 	}
+-	w_bdf_len = fw_all[w_bdf_fi].size;
++	w_bdf_len = fw_all_size(w_bdf_fi);
+ 	w_bdf_off = 0;
+ 	w_bdf_seg = 0;
+ 	LOG("t=%u ms: wlfw: board data %s, %u bytes", g_ms, name, w_bdf_len);
+@@ -6250,14 +7189,15 @@
+ 	state = -1;
+ 	soc_lock = IOLockAlloc();
+ 	if (a05s_is_platform()) {
+-		strlcpy(fw_part, "apnhlos", sizeof(fw_part));
++		strlcpy(fw_part, "modem", sizeof(fw_part));
+ 	}
+ 	(void)PE_parse_boot_argn("modem_part", fw_part, sizeof(fw_part));
+ 	/* sweet_ufs comes up with the root device; neither DSP is needed before that */
+ 	uint8_t probe[16];
+ 	int err = EAGAIN;
++	uint64_t probe_off = a05s_is_platform() ? 0ull : (uint64_t)fw_files[0].off;
+ 	for (int i = 0; i < 120 && err == EAGAIN; i++) {
+-		err = sweet_ufs_read_part(fw_part, fw_files[0].off, probe, sizeof(probe));
++		err = sweet_ufs_read_part(fw_part, probe_off, probe, sizeof(probe));
+ 		if (err == EAGAIN) {
+ 			IOSleep(500);
+ 		}
+@@ -6266,6 +7206,9 @@
+ 		LOG("partition %s: %d", fw_part, err);
+ 		IOLockUnlock(once);
+ 		return false;
++	}
++	if (a05s_is_platform()) {
++		a05s_fw_init();
+ 	}
+ 	smem_map = map_phys(SMEM_PA, SMEM_SIZE, true);
+ 	pool_map = map_phys(modem_pool_base(), MODEM_POOL_SIZE, true);
+@@ -6340,7 +7283,7 @@
+ spes_part_fw_size(const char *path)
+ {
+ 	int i = fw_all_find(path);
+-	return i < 0 ? -1 : (int64_t)fw_all[i].size;
++	return i < 0 ? -1 : (int64_t)fw_all_size(i);
+ }
+ 
+ /* n bytes from offset off of that file, extent by extent. */
+@@ -6348,7 +7291,43 @@
+ spes_part_fw_read(const char *path, uint64_t off, void *dst, uint64_t n)
+ {
+ 	int i = fw_all_find(path);
+-	return i >= 0 && off <= fw_all[i].size && n <= fw_all[i].size - off && fw_all_read(i, off, dst, n);
++	uint32_t sz = fw_all_size(i);
++	return i >= 0 && off <= sz && n <= sz - off && fw_all_read(i, off, dst, n);
++}
++
++static void
++a05s_wlan_supplies_on(void)
++{
++	uint32_t rpm_en = 1;
++	(void)PE_parse_boot_argn("a05s_wlan_rpm", &rpm_en, sizeof(rpm_en));
++	if (rpm_en == 0u) {
++		return;
++	}
++	int gpu = 0, rpmprobe = 0;
++	(void)PE_parse_boot_argn("spesgpu", &gpu, sizeof(gpu));
++	(void)PE_parse_boot_argn("spesrpmprobe", &rpmprobe, sizeof(rpmprobe));
++	if (gpu != 1 && rpmprobe != 1) {
++		LOG("a05s: WCN3990 RPM votes skipped (spesgpu/spesrpmprobe not set)");
++		return;
++	}
++	/* SM-A057G DTB icnss@0c800000: vdd-cx-mx=L8, vdd-1.8-xo=L16, vdd-1.3-rfa=L17, vdd-3.3-ch0=L23 */
++	static const struct { uint32_t id, uv; } ldo[] = {
++		{ 8u, 640000u }, { 16u, 1800000u }, { 17u, 1304000u }, { 23u, 3312000u },
++	};
++	int rc = 0;
++	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
++		for (uint32_t set = 0; set <= 1u; set++) {
++			int r1 = spes_rpm_kvp(set, 0x616F646Cu, ldo[i].id, 0x00007675u, ldo[i].uv);
++			if (r1 != 0) {
++				LOG("a05s: WCN3990 RPM ldoa%u (set %u) not acked; continuing", ldo[i].id, set);
++				return;
++			}
++			int r2 = spes_rpm_kvp(set, 0x616F646Cu, ldo[i].id, 0x6E657773u, 1u);
++			rc |= r1 | r2;
++		}
++		IOSleep(2);
++	}
++	LOG("a05s: WCN3990 RPM supplies L8/L16/L17/L23 %s", rc == 0 ? "ON" : "partial");
+ }
+ 
+ static void
+@@ -6360,6 +7339,9 @@
+ 	if (!spes_soc_map()) {
+ 		thread_terminate(current_thread());
+ 		return;
++	}
++	if (a05s_is_platform() && wifi_enabled()) {
++		a05s_wlan_supplies_on();
+ 	}
+ 	if (wifi_enabled() && !smmu_identity(WLAN_SID, WLAN_SID_MASK, "WLAN")) {
+ 		LOG("wifi: no SMMU stream for WLAN, the radio stays off");
