@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: A05s Port <a05s@local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 175] a05s: skip WC scanout cache flush, immediate vsync-latched direct present, faster GPU SMMU mapping
+
+Live perfdump telemetry on SM-A057G showed 7.1-15.5 ms EAGL frames and 5.5 ms GPU
+submissions at 775 MHz on a 90 Hz panel, while three kernel hot paths wasted CPU/latency:
+- SweetFramebuffer::directPresent() ran ~172,800 dc cvac flushes (~11 MiB) on every
+  frame under fLock even though scanout pool slots are kIOMapWriteCombineCache.
+  Skip the loop for write-combined surfaces (keep dsb sy), saving ~6-10 ms/frame.
+- AppleCLCD::swap() waited an extra full vsync period before waking presenterThread
+  even though VIG0 CTL_FLUSH is hardware vsync-latched. Wake immediately on direct
+  scanout (sweetfb_imm=0 to disable) and retain 4 recent fScanned surfaces.
+- spes_gpu_backend.h + RedwoodGPU::newBuffer(): cache last buffer owner in
+  spes_gpu_owner(), consume full contiguous runs from getPhysicalSegment(), clean
+  L3 PTEs with dc cvac + single dsb sy before TLBIASID, and lower GPU_ASK_AGAIN_US
+  from 200 us to 100 us.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -171,7 +171,7 @@
+ 	bool          fDirect;        /* VIG0 was found scanning our boot framebuffer */
+ 	uint32_t      fBootSrc, fBootStride;
+ 	uint64_t      fScanPhys;      /* what VIG0 fetches now */
+-	SweetSurface *fScanned[2];    /* the surface on screen and the one before (the MDP may still read it) */
++	SweetSurface *fScanned[4];    /* surfaces recently handed to VIG0 (kept alive across vsyncs) */
+ 	uint32_t      fDirectFrames, fCopiedFrames;
+ 	IOMemoryMap  *fBlack;           /* a black panel frame in the scanout pool: display off is a flip */
+ 	uint64_t      fBlackPhys;
+@@ -926,6 +926,22 @@
+ 	fDirty = true;
+ 	fMissed = 0;
+ 	sweet_fb_swap_count++;
++	/*
++	 * Direct scanout uses hardware vsync-latched CTL_FLUSH (VIG0), so wake the presenter
++	 * immediately on swap instead of delaying an extra full vsync period (sweetfb_imm=0 off).
++	 */
++	if (fDirect && fFlushTicks == 1) {
++		static int imm = -1;
++		if (imm < 0) {
++			uint32_t v = 1;
++			(void)PE_parse_boot_argn("sweetfb_imm", &v, sizeof(v));
++			imm = v != 0;
++		}
++		if (imm) {
++			fPresentReady = true;
++			IOLockWakeup(fLock, &fPresentReady, true);
++		}
++	}
+ 	IOLockUnlock(fLock);
+ }
+ 
+@@ -1123,7 +1139,9 @@
+ 	if (s != NULL) {
+ 		s->retain();
+ 	}
+-	OSSafeReleaseNULL(fScanned[1]);
++	OSSafeReleaseNULL(fScanned[3]);
++	fScanned[3] = fScanned[2];
++	fScanned[2] = fScanned[1];
+ 	fScanned[1] = fScanned[0];
+ 	fScanned[0] = s;
+ }
+@@ -1159,9 +1177,15 @@
+ 	if (va == 0 || (pa & 0xf) != 0 || pa + (uint64_t)fHeight * s->bytesPerRow > (1ull << 32)) {
+ 		return false;
+ 	}
+-	/* The MDP does not snoop CPU caches (CoreAnimation may have written some pixels itself). */
+-	for (uintptr_t line = (va + window) & ~(uintptr_t)63; line < va + window + (uint64_t)fHeight * s->bytesPerRow; line += 64) {
+-		__asm__ volatile ("dc cvac, %0" : : "r" (line));
++	/*
++	 * Scanout pool slots are mapped write-combined (kIOMapWriteCombineCache), so CPU writes
++	 * bypass the D-cache completely. Skipping the ~11 MiB dc cvac loop saves ~6-10 ms/frame
++	 * under fLock; cached surfaces still clean every line before VIG0 fetches them.
++	 */
++	if (s->mapCache != kIOMapWriteCombineCache) {
++		for (uintptr_t line = (va + window) & ~(uintptr_t)63; line < va + window + (uint64_t)fHeight * s->bytesPerRow; line += 64) {
++			__asm__ volatile ("dc cvac, %0" : : "r" (line));
++		}
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	scanFrom(pa, s->bytesPerRow, s);
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -20,6 +20,7 @@
+  uint8_t used[SPES_GPU_GRANULES];
+  struct { uint64_t base, size, span; bool unmapped; } buffers[SPES_GPU_BUFFERS];
+  uint32_t submissions, timed_through;
++ int last_owner;
+ } sg;
+ uint32_t gpu_va, gpu_log;
+ extern void RedwoodGPUStart(void);
+@@ -49,6 +50,7 @@
+  * 4-29 ms. That sleeping sync stays as the fallback if the spin runs out.
+  */
+ static bool spes_gpu_backend_sync(void) {
++ __asm__ volatile ("dsb sy" ::: "memory"); /* ensure batched PTE dc cvac lines hit PoC */
+  touch_wr(sg.smmu, sg.context + 0x610u, 0u); /* TLBIASID, ASID 0 */
+  touch_wr(sg.smmu, sg.context + 0x7f0u, 1u); /* TLBSYNC */
+  for (unsigned n = 0; n < 100000u; ++n)
+@@ -60,10 +62,14 @@
+ static int spes_gpu_owner(uint64_t address, uint64_t size) {
+  if (!size || address < SPES_GPU_BASE || address >= SPES_GPU_BASE + SPES_GPU_SIZE ||
+      size > SPES_GPU_BASE + SPES_GPU_SIZE - address) return -1;
++ unsigned hint = (unsigned)sg.last_owner;
++ if (hint < SPES_GPU_BUFFERS && sg.buffers[hint].base && address >= sg.buffers[hint].base &&
++     address - sg.buffers[hint].base < sg.buffers[hint].size &&
++     size <= sg.buffers[hint].size - (address - sg.buffers[hint].base)) return (int)hint;
+  for (unsigned i=0;i<SPES_GPU_BUFFERS;++i)
+   if (sg.buffers[i].base && address >= sg.buffers[i].base &&
+       address - sg.buffers[i].base < sg.buffers[i].size &&
+-      size <= sg.buffers[i].size - (address - sg.buffers[i].base)) return (int)i;
++      size <= sg.buffers[i].size - (address - sg.buffers[i].base)) { sg.last_owner = (int)i; return (int)i; }
+  return -1;
+ }
+ uint64_t redwood_gpu_address(uint64_t size) {
+@@ -109,7 +115,7 @@
+  if(!leaf || *leaf)return false;
+  *leaf=physical|0xe43ull|(sg.cacheable?4ull:0ull)|(ro?0x80ull:0); /* MAIR0[1]: cached */
+  sg.buffers[owner].unmapped=false;
+- to_memory((vm_offset_t)leaf,8);
++ __asm__ volatile ("dc cvac, %0" : : "r" ((vm_offset_t)leaf & ~(vm_offset_t)63) : "memory");
+  return true;
+ }
+ bool redwood_gpu_mapped(void) {
+@@ -141,7 +147,7 @@
+  /* (RedwoodGPU unmaps a buffer only once its own fence is done) */
+  for(uint64_t offset=0;offset<size;offset+=4096){
+   uint64_t *leaf=spes_gpu_leaf(address+offset,false);
+-  if(leaf){*leaf=0;to_memory((vm_offset_t)leaf,8);}
++  if(leaf){*leaf=0;__asm__ volatile ("dc cvac, %0" : : "r" ((vm_offset_t)leaf & ~(vm_offset_t)63) : "memory");}
+  }
+  if(!spes_gpu_backend_sync())return false;
+  sg.buffers[owner].unmapped=true;
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -220,7 +220,7 @@
+ #define GPU_SUBMIT_CMDS         128
+ #define GPU_SUBMIT_BOS          8192
+ #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
+-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
++#define GPU_ASK_AGAIN_US        100             /* while waiting for the core: lower fence wakeup overshoot */
+ #define GPU_PUSH_AGAIN_MS       50              /* a surface whose seed has not moved is pushed out of the cache again this long after the last */
+ 
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
+@@ -757,11 +757,23 @@
+ 		IOLog("RedwoodGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		return NULL;
+ 	}
+-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
++	for (uint64_t offset = 0; offset < size && mapped; ) {
+ 		IOByteCount length = 0;
+ 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+ 
+-		mapped = phys != 0 && !(phys & 4095) && length >= 4096 && redwood_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		if (phys == 0 || (phys & 4095) || length < 4096) {
++			mapped = false;
++			break;
++		}
++		uint64_t seg = MIN((uint64_t)length, size - offset) & ~4095ull;
++		if (seg == 0) {
++			mapped = false;
++			break;
++		}
++		for (uint64_t p = 0; p < seg && mapped; p += 4096) {
++			mapped = redwood_gpu_map(b->address + offset + p, phys + p, flags & MSM_BO_GPU_READONLY);
++		}
++		offset += seg;
+ 	}
+ 	mapped = redwood_gpu_mapped() && mapped;
+ 	if (!mapped) {
