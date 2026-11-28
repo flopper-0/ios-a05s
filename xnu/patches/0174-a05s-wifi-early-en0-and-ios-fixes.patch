@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: A05s Port <a05s@local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 174] a05s: publish en0 + RedwoodWLAN before IONetworkStack/configd, fix Open AUTH_TYPE & PHY_MODE
+
+On SM-A057G, spes_modem_thread waits for sweettouchdelay=5 + GPU RPM supplies
+before booting WLFW (~10 s into boot). Previously MiniIONetworkStackStart() ran
+before launchd while en0/RedwoodWLAN arrived 8-10 s later, so configd's
+InterfaceNamer/PreferencesMonitor declared *QUIET* with zero interfaces and
+never created a DHCP service for en0 (wifid joined and received 104 frames but
+iOS sent 0 frames).
+
+- Attach en0 + RedwoodWLAN + seed 37 channels + start MiniIONetworkStack in
+  strict order from bsd_do_post() before load_init_program() on /a05s-platform.
+- Upgrade RedwoodWLANController to inherit IO80211Controller : IOEthernetController :
+  IONetworkController, attach under /arm-io/wlan, and set local-mac-address.
+- Add Apple80211 PHY_MODE (14) and report upper=0 for Open networks in AUTH_TYPE (2).
+- Allow early POWER=on before WLFW completes and match requested BSSID in sta_join().
+---
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1107,8 +1107,10 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern void spes_ufs_probe(void);
+ 	extern void spes_touch_probe(void);
++	extern void spes_sta_early_attach(void);
+ 	spes_ufs_probe();
+ 	spes_touch_probe();
++	spes_sta_early_attach();
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+diff --git a/bsd/sys/redwood_sta.h b/bsd/sys/redwood_sta.h
+--- a/bsd/sys/redwood_sta.h
++++ b/bsd/sys/redwood_sta.h
+@@ -96,6 +96,7 @@
+ #ifdef KERNEL
+ /* ---- the station side ---- */
+ void     redwood_sta_attach(const struct redwood_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
++void     redwood_sta_seed_channels(unsigned (*fn)(struct redwood_sta_channel *, unsigned));
+ void     redwood_sta_lost(int error);                                   /* the network joined is gone by itself */
+ 
+ /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
+diff --git a/bsd/dev/redwood_sta.c b/bsd/dev/redwood_sta.c
+--- a/bsd/dev/redwood_sta.c
++++ b/bsd/dev/redwood_sta.c
+@@ -200,6 +200,19 @@
+ }
+ 
+ void
++redwood_sta_seed_channels(unsigned (*fn)(struct redwood_sta_channel *out, unsigned most))
++{
++	if (fn == NULL) {
++		return;
++	}
++	lck_mtx_lock(&sta_lock);
++	if (channel_count == 0) {
++		channel_count = fn(channels, CHANNELS_MOST);
++	}
++	lck_mtx_unlock(&sta_lock);
++}
++
++void
+ redwood_sta_lost(int error)
+ {
+ 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
+@@ -236,7 +249,7 @@
+ 	lck_mtx_lock(&sta_lock);
+ 	if (sta_ops == NULL) {
+ 		lck_mtx_unlock(&sta_lock);
+-		return ENXIO;
++		return on ? 0 : ENXIO;
+ 	}
+ 	sta_on = on;
+ 	asked_power = true;
+diff --git a/bsd/dev/spes_sta.c b/bsd/dev/spes_sta.c
+--- a/bsd/dev/spes_sta.c
++++ b/bsd/dev/spes_sta.c
+@@ -4,6 +4,7 @@
+  * made (a radio, link down: no data path yet) and the station attached, so that wifid finds a
+  * Wi-Fi interface and Settings can list what the scans hear. Joining is not there yet.
+  */
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>
+@@ -13,6 +14,7 @@
+ #include <sys/systm.h>
+ 
+ extern kern_return_t thread_terminate(thread_t thread);
++extern bool a05s_is_platform(void);
+ 
+ struct spes_wlan_bss {
+ 	uint8_t bssid[6];
+@@ -102,18 +104,26 @@
+ 	sta_last_error = error;
+ 	bzero(&sta_joined_bss, sizeof(sta_joined_bss));
+ 	if (error == 0) {
+-		for (unsigned i = 0; spes_wlan_heard(i, &t); i++) {
+-			if (t.ssid_length == what->ssid_length && memcmp(t.ssid, what->ssid, t.ssid_length) == 0) {
+-				memcpy(sta_joined_bss.bssid, t.bssid, 6);
+-				memcpy(sta_joined_bss.ssid, t.ssid, t.ssid_length);
+-				sta_joined_bss.ssid_length = t.ssid_length;
+-				sta_joined_bss.frequency = t.frequency;
+-				sta_joined_bss.rssi = t.rssi;
+-				sta_joined_bss.beacon_interval = t.beacon_interval;
+-				sta_joined_bss.capability = t.capability;
+-				sta_joined_bss.elements_length = t.elements_length < REDWOOD_STA_ELEMENTS_MOST ? t.elements_length : REDWOOD_STA_ELEMENTS_MOST;
+-				memcpy(sta_joined_bss.elements, t.elements, sta_joined_bss.elements_length);
+-				break;
++		bool matched = false;
++		for (int pass = 0; pass < 2 && !matched; pass++) {
++			for (unsigned i = 0; spes_wlan_heard(i, &t); i++) {
++				bool ok = (t.ssid_length == what->ssid_length && memcmp(t.ssid, what->ssid, t.ssid_length) == 0);
++				if (pass == 0 && any) {
++					ok = ok && (memcmp(t.bssid, what->bssid, 6) == 0);
++				}
++				if (ok) {
++					memcpy(sta_joined_bss.bssid, t.bssid, 6);
++					memcpy(sta_joined_bss.ssid, t.ssid, t.ssid_length);
++					sta_joined_bss.ssid_length = t.ssid_length;
++					sta_joined_bss.frequency = t.frequency;
++					sta_joined_bss.rssi = t.rssi;
++					sta_joined_bss.beacon_interval = t.beacon_interval;
++					sta_joined_bss.capability = t.capability;
++					sta_joined_bss.elements_length = t.elements_length < REDWOOD_STA_ELEMENTS_MOST ? t.elements_length : REDWOOD_STA_ELEMENTS_MOST;
++					memcpy(sta_joined_bss.elements, t.elements, sta_joined_bss.elements_length);
++					matched = true;
++					break;
++				}
+ 			}
+ 		}
+ 	}
+@@ -194,15 +204,65 @@
+ 	.poll = NULL,
+ };
+ 
++static LCK_GRP_DECLARE(spes_sta_grp, "spes-sta");
++static LCK_MTX_DECLARE(spes_sta_lock, &spes_sta_grp);
++static bool sta_net_attached;
++static bool sta_mini_started;
++
++void MiniIONetworkStackStart(void);   /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
++
++static bool
++sta_attach_net_once(void)
++{
++	bool attached;
++	lck_mtx_lock(&spes_sta_lock);
++	if (!sta_net_attached) {
++		spes_wlan_address(sta_link.address);
++		memcpy(sta_ops.address, sta_link.address, 6);
++		spes_wlan_rx_hook = sta_rx;
++		spes_wlan_link_hook = sta_link_changed;
++		sta_net_attached = redwood_net_attach(&sta_link);
++	}
++	if (!sta_mini_started) {
++		MiniIONetworkStackStart();
++		sta_mini_started = true;
++	}
++	attached = sta_net_attached;
++	lck_mtx_unlock(&spes_sta_lock);
++	return attached;
++}
++
++/*
++ * A05s: publish en0 + RedwoodWLAN strictly BEFORE MiniIONetworkStack and launchd.
++ * On A05s, modem_boot waits for sweettouchdelay=5 + GPU RPM supplies, so WLFW does
++ * not finish until ~10 s into boot; if IONetworkStack is published before en0 exists,
++ * configd marks InterfaceNamer *QUIET* with zero interfaces and never creates a DHCP
++ * service for en0.
++ */
++void spes_sta_early_attach(void);
++void
++spes_sta_early_attach(void)
++{
++	uint32_t modem = 0, wifi = 0;
++	if (!a05s_is_platform()) {
++		return;
++	}
++	(void)PE_parse_boot_argn("modem", &modem, sizeof(modem));
++	(void)PE_parse_boot_argn("wifi", &wifi, sizeof(wifi));
++	if (modem == 0 || wifi == 0) {
++		return;
++	}
++	redwood_net_init();
++	redwood_sta_seed_channels(sta_channels);
++	bool ok = sta_attach_net_once();
++	printf("SPES WIFI: early en0 + RedwoodWLAN + IONetworkStack before launchd (%s)\n", ok ? "ok" : "FAILED");
++}
++
+ /* from the modem thread, once the radio is up: keep it short, the work goes on a thread */
+ static void
+ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ {
+-	spes_wlan_address(sta_link.address);
+-	memcpy(sta_ops.address, sta_link.address, 6);
+-	spes_wlan_rx_hook = sta_rx;
+-	spes_wlan_link_hook = sta_link_changed;
+-	if (redwood_net_attach(&sta_link)) {
++	if (sta_attach_net_once()) {
+ 		redwood_sta_attach(&sta_ops);
+ 		printf("SPES WIFI: en0 and the station are up for iOS\n");
+ 	}
+@@ -218,11 +278,15 @@
+ 	}
+ }
+ 
+-void MiniIONetworkStackStart(void);   /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
+ void spes_sta_init(void);
+ void
+ spes_sta_init(void)
+ {
+-	MiniIONetworkStackStart();              /* configd waits for it before it calls the registry quiet */
++	uint32_t wifi = 0;
++	(void)PE_parse_boot_argn("wifi", &wifi, sizeof(wifi));
++	if (!a05s_is_platform() || wifi == 0) {
++		MiniIONetworkStackStart();      /* configd waits for it before it calls the registry quiet */
++		sta_mini_started = true;
++	}
+ 	spes_wlan_ready_hook = sta_ready;
+ }
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -399,6 +399,31 @@
+ 		request->req_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
+ 		    state->phase == REDWOOD_STA_SCANNING ? 1 : 0;
+ 		break;
++	case 14: {                              /* PHY_MODE: supported and active APPLE80211_MODE_* bitmasks */
++		struct {
++			uint32_t version, supported, active;
++		} answer = { .version = 1, .supported = 2 | 4 | 8 | 16 | 128 };
++
++		if (state->phase == REDWOOD_STA_JOINED) {
++			answer.active = state->bss.frequency >= 5000 ? 2 : 8;
++			unsigned length = state->bss.elements_length < sizeof(state->bss.elements) ?
++			    state->bss.elements_length : (unsigned)sizeof(state->bss.elements);
++			for (unsigned at = 0; at + 2 <= length;) {
++				unsigned id = state->bss.elements[at], size = state->bss.elements[at + 1];
++				if (at + 2 + size > length) {
++					break;
++				}
++				if (id == 61 && size >= 22 && answer.active != 128) {
++					answer.active = 16;
++				} else if (id == 192 && size >= 5) {
++					answer.active = 128;
++				}
++				at += 2 + size;
++			}
++		}
++		error = give(request, &answer, sizeof(answer));
++		break;
++	}
+ 	case 1:                                 /* its name; the length goes back in the request */
+ 		if (state->phase != REDWOOD_STA_JOINED) {
+ 			error = ENXIO;
+@@ -436,10 +461,10 @@
+ 	case 103:                               /* all of it, as a scan's result */
+ 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss);
+ 		break;
+-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
++	case 2: {                               /* how it was joined: open system, then none (open) or WPA2-PSK */
+ 		struct {
+ 			uint32_t version, lower, upper, extended;
+-		} answer = { .version = 1, .lower = 1, .upper = 8 };
++		} answer = { .version = 1, .lower = 1, .upper = (state->bss.capability & 0x0010u) ? 8u : 0u };
+ 
+ 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+diff --git a/iokit/Kernel/arm/RedwoodWLAN.cpp b/iokit/Kernel/arm/RedwoodWLAN.cpp
+--- a/iokit/Kernel/arm/RedwoodWLAN.cpp
++++ b/iokit/Kernel/arm/RedwoodWLAN.cpp
+@@ -32,12 +32,26 @@
+ 
+ extern "C" void RedwoodWLANStart(const char * interface, const uint8_t * address);
+ 
+-class IO80211Controller : public IOService
++class IONetworkController : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkController);
++};
++
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController
++{
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController
+ {
+ 	OSDeclareDefaultStructors(IO80211Controller);
+ };
+ 
+-OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+ 
+ class IONetworkInterface : public IOService
+ {
+@@ -92,6 +106,8 @@
+ RedwoodWLANStart(const char * interface, const uint8_t * address)
+ {
+ 	IOService * platform = IOService::getPlatform();
++	OSDictionary * match = IOService::nameMatching("wlan");
++	IOService * node = match != NULL ? IOService::copyMatchingService(match) : NULL;
+ 	IO80211Controller * controller = OSTypeAlloc(IO80211Controller);
+ 	RedwoodWLAN * wlan = OSTypeAlloc(RedwoodWLAN);
+ 	OSData * mac;
+@@ -100,15 +116,24 @@
+ 	if (platform == NULL || controller == NULL || wlan == NULL || !controller->init() || !wlan->init()) {
+ 		OSSafeReleaseNULL(controller);
+ 		OSSafeReleaseNULL(wlan);
++		OSSafeReleaseNULL(node);
++		OSSafeReleaseNULL(match);
+ 		IOLog("RedwoodWLAN: cannot create the services\n");
+ 		return;
+ 	}
+ 	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+ 		controller->setProperty("IOMACAddress", mac);
++		if (node != NULL) {
++			node->setProperty("local-mac-address", mac);
++		}
+ 		mac->release();
+ 	}
+ 	controller->setProperty("IOBuiltin", true);
+-	if ((controller = (IO80211Controller *) publish(controller, platform, "RedwoodWLANController")) == NULL) {
++	OSSafeReleaseNULL(match);
++	bool under_wlan = (node != NULL);
++	controller = (IO80211Controller *) publish(controller, node != NULL ? node : platform, "RedwoodWLANController");
++	OSSafeReleaseNULL(node);
++	if (controller == NULL) {
+ 		wlan->release();
+ 		IOLog("RedwoodWLAN: the controller did not start\n");
+ 		return;
+@@ -131,6 +156,7 @@
+ 	if (publish(wlan, controller, "RedwoodWLAN") == NULL) {
+ 		IOLog("RedwoodWLAN: the service did not start\n");
+ 	} else {
++		IOLog("RedwoodWLAN: published %s under %s\n", interface, under_wlan ? "wlan" : "platform");
+ 		wlan->release();
+ 	}
+ 	controller->release();
