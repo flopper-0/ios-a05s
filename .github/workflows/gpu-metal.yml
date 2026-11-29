@@ -91,41 +91,105 @@ jobs:
           HBB: ${{ inputs.highest_bank_bit }}
         run: |
           set -euo pipefail
-          # 1. Keep Darwin endian.h / dlfcn.h visible when flex-generated lexers define _POSIX_C_SOURCE.
-          # 2. Honor inputs.highest_bank_bit (14 on SM-A057G & spes).
-          # 3. Force LC_DYLD_CHAINED_FIXUPS on Xcode 16 ld_prime: Meson passes -Wl,-undefined,dynamic_lookup
-          #    which causes ld_prime on iOS 16 to drop chained fixups and emit dyld_stub_binder.
-          python3 - tools/build-spes-turnip-macos.sh "$HBB" <<'PY'
+          SDK="$PWD/research/deps/sdks/iPhoneOS16.5.sdk"
+
+          # Auto-probe which linker flags produce LC_DYLD_CHAINED_FIXUPS without dyld_stub_binder
+          # when linking Mach-O weak-import entrypoints (Mesa vk_entrypoints_gen.py) on this Xcode.
+          PROBE_DIR=$(mktemp -d)
+          cat > "$PROBE_DIR/t.c" <<'EOF'
+          extern void missing_weak_fn(void) __attribute__((weak));
+          void *table[] = { (void *)missing_weak_fn };
+          void exported_fn(void) {}
+          EOF
+          /usr/bin/clang -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot "$SDK" -c "$PROBE_DIR/t.c" -o "$PROBE_DIR/t.o"
+
+          TURNIP_LINK_MODE=""
+          probe_link() {
+            local mode="$1"; shift
+            rm -f "$PROBE_DIR/libt.dylib"
+            if /usr/bin/clang -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot "$SDK" \
+                -dynamiclib "$PROBE_DIR/t.o" "$@" -o "$PROBE_DIR/libt.dylib" 2>"$PROBE_DIR/err.txt"; then
+              if otool -l "$PROBE_DIR/libt.dylib" | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS' && \
+                 ! nm -m "$PROBE_DIR/libt.dylib" | grep -q dyld_stub_binder; then
+                echo "Linker probe PASS [$mode]: $*"
+                TURNIP_LINK_MODE="$mode"
+                return 0
+              fi
+              echo "Linker probe no-chained-fixups [$mode]: $(otool -l "$PROBE_DIR/libt.dylib" | grep 'cmd LC_DYLD' | tr '\n' ' ')"
+            else
+              echo "Linker probe link-err [$mode]: $(tr '\n' ' ' < "$PROBE_DIR/err.txt")"
+            fi
+            return 1
+          }
+
+          probe_link "fixup_chains" -Wl,-ios_version_min,16.0 -Wl,-undefined,dynamic_lookup -Wl,-fixup_chains || \
+          probe_link "ld_classic"   -Wl,-ios_version_min,16.0 -Wl,-undefined,dynamic_lookup -Wl,-fixup_chains -Wl,-ld_classic || \
+          probe_link "ld_classic_def" -Wl,-ios_version_min,16.0 -Wl,-undefined,dynamic_lookup -Wl,-ld_classic || \
+          probe_link "explicit_U"   -Wl,-ios_version_min,16.0 -Wl,-U,_missing_weak_fn -Wl,-fixup_chains || \
+          { echo "ERROR: no linker mode produced LC_DYLD_CHAINED_FIXUPS without dyld_stub_binder!" >&2; exit 1; }
+          rm -rf "$PROBE_DIR"
+
+          # Patch build-spes-turnip-macos.sh with -D_DARWIN_C_SOURCE, inputs.highest_bank_bit,
+          # and the verified chained-fixups linker mode.
+          python3 - tools/build-spes-turnip-macos.sh "$HBB" "$TURNIP_LINK_MODE" <<'PY'
           import sys
           from pathlib import Path
           p = Path(sys.argv[1])
           hbb = int(sys.argv[2])
+          mode = sys.argv[3]
           s = p.read_text()
+
           old = "'-isysroot', '$sdk'"
           new = "'-isysroot', '$sdk', '-D_DARWIN_C_SOURCE'"
           if new not in s:
               assert s.count(old) == 3, f"expected 3 occurrences, got {s.count(old)}"
               s = s.replace(old, new)
+
           old_ld = "['-Wl,-ios_version_min,16.0']"
-          new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-fixup_chains']"
-          if new_ld not in s:
-              assert s.count(old_ld) == 2, f"expected 2 link_args, got {s.count(old_ld)}"
-              s = s.replace(old_ld, new_ld)
-          ninja_line = 'ninja -C "$b/build" -j"$(sysctl -n hw.ncpu)" src/freedreno/vulkan/libvulkan_freedreno.dylib'
-          strip_step = (
-              'python3 - "$b/build/build.ninja" <<\'STRIPPY\'\n'
-              'import re, sys\n'
-              'from pathlib import Path\n'
-              'bn = Path(sys.argv[1])\n'
-              'txt = bn.read_text()\n'
-              'new_txt, n = re.subn(r"(?:-Wl,-undefined,dynamic_lookup|-undefined\\s+dynamic_lookup)", "", txt)\n'
-              'bn.write_text(new_txt)\n'
-              'print(f"turnip build.ninja: stripped {n} dynamic_lookup flag(s) to preserve LC_DYLD_CHAINED_FIXUPS")\n'
-              'STRIPPY\n'
-              + ninja_line
-          )
-          assert s.count(ninja_line) == 1, "ninja_line anchor not found"
-          s = s.replace(ninja_line, strip_step, 1)
+          if mode == "fixup_chains":
+              new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-fixup_chains']"
+          elif mode == "ld_classic":
+              new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-fixup_chains', '-Wl,-ld_classic']"
+          elif mode == "ld_classic_def":
+              new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-ld_classic']"
+          elif mode == "explicit_U":
+              new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-fixup_chains']"
+          else:
+              raise SystemExit(f"unknown mode {mode}")
+          assert s.count(old_ld) == 2, f"expected 2 link_args, got {s.count(old_ld)}"
+          s = s.replace(old_ld, new_ld)
+
+          if mode == "explicit_U":
+              ninja_line = 'ninja -C "$b/build" -j"$(sysctl -n hw.ncpu)" src/freedreno/vulkan/libvulkan_freedreno.dylib'
+              wrap = (
+                  'ninja -C "$b/build" -j"$(sysctl -n hw.ncpu)" src/freedreno/vulkan/libvulkan_freedreno.dylib || true\n'
+                  'rm -f "$b/build/src/freedreno/vulkan/libvulkan_freedreno.dylib"\n'
+                  'python3 - "$b/build/build.ninja" "$b/build" <<\'UPY\'\n'
+                  'import re, subprocess, sys\n'
+                  'from pathlib import Path\n'
+                  'bn = Path(sys.argv[1])\n'
+                  'bdir = Path(sys.argv[2])\n'
+                  'txt = bn.read_text()\n'
+                  'objs = [str(x) for x in bdir.rglob("*.o")] + [str(x) for x in bdir.rglob("*.a")]\n'
+                  'weak_u = set()\n'
+                  'for chunk_i in range(0, len(objs), 200):\n'
+                  '    out = subprocess.check_output(["/usr/bin/nm", "-m"] + objs[chunk_i:chunk_i+200], text=True, errors="ignore")\n'
+                  '    for line in out.splitlines():\n'
+                  '        m = re.search(r"\\(undefined\\)\\s+weak\\s+external\\s+(\\S+)", line)\n'
+                  '        if m:\n'
+                  '            weak_u.add(m.group(1))\n'
+                  'assert weak_u, "no weak undefined symbols found via nm -m"\n'
+                  'rsp = bdir / "turnip_weak_u.rsp"\n'
+                  'rsp.write_text("\\n".join(f"-Wl,-U,{sym}" for sym in sorted(weak_u)) + "\\n")\n'
+                  'new_txt, n = re.subn(r"(?:-Wl,-undefined,dynamic_lookup|-undefined\\s+dynamic_lookup)", f"@{rsp}", txt)\n'
+                  'bn.write_text(new_txt)\n'
+                  'print(f"turnip build.ninja: replaced {n} dynamic_lookup with {len(weak_u)} explicit -Wl,-U weak symbols")\n'
+                  'UPY\n'
+                  + ninja_line
+              )
+              assert s.count(ninja_line) == 1
+              s = s.replace(ninja_line, wrap, 1)
+
           if hbb != 14:
               old_hbb = "modified.highest_bank_bit = 14;"
               assert old_hbb in s
