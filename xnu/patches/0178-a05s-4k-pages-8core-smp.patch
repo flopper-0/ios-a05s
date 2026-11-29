@@ -13,8 +13,10 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
      use iOS's 63 GiB MACH_VM_MAX_ADDRESS_RAW (0x0000000FC0000000) so user VAs fit 39-bit
      TTBR0 and pass pmap.c's 4K commpage nesting static_assert, and use iOS's 24 GiB
      ZONE_MAP_VA_SIZE + max_mem compressor pool so kmem_range_init fits 39-bit kernel VA.
-3. osfmk/arm/pmap/pmap.h:
+3. osfmk/arm/pmap/pmap.h, osfmk/arm/pmap/pmap.c:
    - Bump BOOTSTRAP_TABLE_SIZE from 8 to 20 pages for >2 GiB RAM across 1 GiB L1 slots.
+   - Align randomized CONFIG_ARM_PFZ commpage_text_va to PAGE_RATIO (16 KiB) in
+     pmap_create_commpages() so write_pte_fast() never receives an unaligned 4 KiB ptep.
 4. osfmk/arm64/start.s, cpu.c, arm_init.c, pexpert/arm/pe_fiq.c, SweetCPU.cpp, arm_vm_init.c, sweet_early.c:
    - Guard 16K-only start.s V=P early FB block hack; move SWEET_EARLY_FB_VA to
      LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE mapping 6 x 2 MiB blocks (12 MiB) inside the
@@ -124,6 +126,20 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
  #endif /* defined(ARM_LARGE_MEMORY) */
  
  typedef uint64_t tt_entry_t; /* translation table entry type */
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10891,8 +10891,10 @@
+ 
+ 	vm_map_address_t commpage_text_va = 0;
+ 
++	int num_pages = num_ptes / (int)PAGE_RATIO;
++
+ 	do {
+-		int text_leaf_index = random() % num_ptes;
++		int text_leaf_index = (int)(random() % (uint32_t)num_pages) * (int)PAGE_RATIO;
+ 
+ 		// Generate a VA for the commpage text with the same root and twig index as data
+ 		// comm page, but with new leaf index we've just generated.
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
 @@ -126,6 +126,28 @@
