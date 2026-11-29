@@ -73,6 +73,81 @@ jobs:
       - name: Build guarded EAGL bridge (libredwood-gl.dylib)
         run: |
           set -euo pipefail
+          # 1. Remove hardcoded FD_MESA_DEBUG=sysmem,noubwc (enabling Adreno 610 GMEM + UBWC like JM21)
+          #    while supporting runtime overrides via kern.bootargs glenv=KEY=VAL (e.g. glenv=FD_MESA_DEBUG=sysmem,noubwc).
+          python3 - xnu/graphics/spes_gl_preflight.c <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old_loop = '   if(!strcmp(word,"spesgpu=1"))enabled=1;'
+          new_loop = (
+              '   if(!strcmp(word,"spesgpu=1"))enabled=1;\n'
+              '   else if(!strncmp(word,"glenv=",6)){\n'
+              '    char *eq=strchr(word+6,\'=\');\n'
+              '    if(eq && eq>word+6){*eq=0;setenv(word+6,eq+1,1);*eq=\'=\';}\n'
+              '   }'
+          )
+          assert s.count(old_loop) == 1, "spes_gl_preflight.c loop anchor not found"
+          s = s.replace(old_loop, new_loop, 1)
+          old_env = ' setenv("FD_MESA_DEBUG","sysmem,noubwc",1);'
+          new_env = ' /* Respect glenv=FD_MESA_DEBUG=... from boot-args; default unset enables GMEM + UBWC. */'
+          assert s.count(old_env) == 1, "spes_gl_preflight.c setenv anchor not found"
+          s = s.replace(old_env, new_env, 1)
+          p.write_text(s)
+          PY
+
+          # 2. Fix surface_to_target() in eagl-attach-gpu.patch: save/disable/restore GL_SCISSOR_TEST
+          #    around glBlitFramebuffer and unbind GL_PIXEL_UNPACK_BUFFER around glTexImage2D(..., NULL).
+          python3 - tools/build-spes-eagl-macos.sh <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          anchor = 'patch -s "$out/eagl-spes.c" < "$root/tools/eagl-attach-gpu.patch"'
+          fix = anchor + r'''
+          python3 - "$out/eagl-spes.c" <<'FIXPY'
+          import sys
+          from pathlib import Path
+          ep = Path(sys.argv[1])
+          es = ep.read_text()
+          old_fn = """\tif (had_width != image->width || had_height != image->height ||
+          \t    had_format != (GLint)internal_format(image->internal, image->format)) {
+          \t\tglTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
+          \t\t    image->format, image->type, NULL);
+          \t\tif (glGetError() != 0) {
+          \t\t\treturn false;
+          \t\t}
+          \t}"""
+          new_fn = """\tif (had_width != image->width || had_height != image->height ||
+          \t    had_format != (GLint)internal_format(image->internal, image->format)) {
+          \t\tGLint unpack = 0;
+          \t\tglGetIntegerv(0x88ef, &unpack);
+          \t\tif (unpack != 0) glBindBuffer(0x88ec, 0);
+          \t\tglTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
+          \t\t    image->format, image->type, NULL);
+          \t\tif (unpack != 0) glBindBuffer(0x88ec, (GLuint)unpack);
+          \t\tif (glGetError() != 0) {
+          \t\t\treturn false;
+          \t\t}
+          \t}"""
+          assert es.count(old_fn) == 1, "surface_to_target glTexImage2D anchor not found"
+          es = es.replace(old_fn, new_fn, 1)
+          old_blit = """\t\tglBlitFramebuffer(0, image->invert ? image->height : 0, image->width, image->invert ? 0 : image->height,
+          \t\t    0, 0, image->width, image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);"""
+          new_blit = """\t\tGLboolean scissored = glIsEnabled(0x0c11);
+          \t\tif (scissored) glDisable(0x0c11);
+          \t\tglBlitFramebuffer(0, image->invert ? image->height : 0, image->width, image->invert ? 0 : image->height,
+          \t\t    0, 0, image->width, image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+          \t\tif (scissored) glEnable(0x0c11);"""
+          assert es.count(old_blit) == 1, "surface_to_target glBlitFramebuffer anchor not found"
+          es = es.replace(old_blit, new_blit, 1)
+          ep.write_text(es)
+          FIXPY'''
+          assert s.count(anchor) == 1, "build-spes-eagl-macos.sh patch anchor not found"
+          p.write_text(s.replace(anchor, fix, 1))
+          PY
+
           bash tools/build-spes-eagl-macos.sh \
             research/deps/hackios-userland \
             research/deps/sdks/iPhoneOS16.5.sdk

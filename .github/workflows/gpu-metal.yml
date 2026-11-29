@@ -1,0 +1,183 @@
+name: gpu-metal
+
+on:
+  workflow_dispatch:
+    inputs:
+      highest_bank_bit:
+        description: Adreno 610 highest_bank_bit (14 for SM-A057G & spes)
+        default: "14"
+
+jobs:
+  build-metal:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode & install build dependencies
+        run: |
+          set -euo pipefail
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          /usr/bin/clang --version
+
+          brew install bison cmake ninja llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          mkdir -p research/mesa-build
+          python3 -m venv research/mesa-build/venv
+          research/mesa-build/venv/bin/pip install --upgrade pip
+          research/mesa-build/venv/bin/pip install meson ninja mako pyyaml packaging
+
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          if rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios; then
+            echo "RUST_FALLBACK=0" >> "$GITHUB_ENV"
+            rustup run 1.98.0 rustc --version
+          else
+            echo "::warning::Rust 1.98.0 not available via rustup; falling back to stable toolchain"
+            rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+            echo "RUST_FALLBACK=1" >> "$GITHUB_ENV"
+            rustup run stable rustc --version
+          fi
+
+      - name: Fetch pinned Turnip, NegroniMetal, ios-flame, metal2vulkan, SDK, and Mesa 25.0.7
+        run: |
+          set -euo pipefail
+          mkdir -p research/deps research/mesa-build
+
+          # 1. HackiOS userland (Turnip Mesa patches)
+          git init -q research/deps/hackios-userland
+          git -C research/deps/hackios-userland remote add origin https://github.com/oosexgang/hackios-xnu-userland.git
+          git -C research/deps/hackios-userland fetch --depth 1 origin b4c5513e2df93689895d21fd3b93b723a7bcfdd3
+          git -C research/deps/hackios-userland checkout -q FETCH_HEAD
+
+          # 2. iOSPlus10 (NegroniMetal plugin + Turnip libdrm stand-in + m2v/flame patches)
+          git clone --filter=blob:none --no-checkout https://github.com/akshaynexus/iOSPlus10.git research/deps/iOSPlus10
+          git -C research/deps/iOSPlus10 checkout -q c0a451f
+
+          # 3. ios-flame (Metal2 Objective-C frontend & bridge)
+          git init -q research/deps/ios-flame
+          git -C research/deps/ios-flame remote add origin https://github.com/NWylynko/ios-flame.git
+          git -C research/deps/ios-flame fetch --depth 1 origin 745c4341af86089efb0df851fa8a27fb8face624
+          git -C research/deps/ios-flame checkout -q FETCH_HEAD
+
+          # 4. metal2vulkan (AIR -> SPIR-V / Vulkan runtime)
+          git init -q research/deps/metal2vulkan
+          git -C research/deps/metal2vulkan remote add origin https://github.com/steelbrain/metal2vulkan.git
+          git -C research/deps/metal2vulkan fetch --depth 1 origin 720ef1ce9ae2a2068999a8675717418b9416283e
+          git -C research/deps/metal2vulkan checkout -q FETCH_HEAD
+
+          # 5. Theos patched iPhoneOS16.5.sdk (includes IOKit + IOSurface headers & .tbd)
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git research/deps/sdks
+          git -C research/deps/sdks sparse-checkout set iPhoneOS16.5.sdk
+          test -f research/deps/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/IOKit.framework/IOKit.tbd
+          test -f research/deps/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/IOSurface.framework/IOSurface.tbd
+
+          # 6. Mesa 25.0.7 source archive
+          curl -fSL -o research/mesa-build/mesa-25.0.7.tar.xz https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+          printf '%s\n' '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  research/mesa-build/mesa-25.0.7.tar.xz' | shasum -a 256 -c -
+
+      - name: Build Turnip Vulkan driver (libvulkan_freedreno.dylib)
+        env:
+          HBB: ${{ inputs.highest_bank_bit }}
+        run: |
+          set -euo pipefail
+          # Keep Darwin endian.h / dlfcn.h visible when flex-generated lexers define _POSIX_C_SOURCE,
+          # and honor inputs.highest_bank_bit (14 on SM-A057G & spes).
+          python3 - tools/build-spes-turnip-macos.sh "$HBB" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          hbb = int(sys.argv[2])
+          s = p.read_text()
+          old = "'-isysroot', '$sdk'"
+          new = "'-isysroot', '$sdk', '-D_DARWIN_C_SOURCE'"
+          if new not in s:
+              assert s.count(old) == 3, f"expected 3 occurrences, got {s.count(old)}"
+              s = s.replace(old, new)
+          if hbb != 14:
+              old_hbb = "modified.highest_bank_bit = 14;"
+              assert old_hbb in s
+              s = s.replace(old_hbb, f"modified.highest_bank_bit = {hbb};", 1)
+          p.write_text(s)
+          PY
+
+          bash tools/build-spes-turnip-macos.sh \
+            research/deps/hackios-userland \
+            research/deps/iOSPlus10 \
+            research/deps/sdks/iPhoneOS16.5.sdk
+
+          # build-spes-metal-macos.sh expects Vulkan headers at research/mesa-build/mesa-25.0.7/include
+          ln -sfn ../turnip-build/mesa-25.0.7 research/mesa-build/mesa-25.0.7
+          test -d research/mesa-build/mesa-25.0.7/include/vulkan
+
+      - name: Build NegroniMetal.bundle (ios-flame + metal2vulkan) & probes
+        run: |
+          set -euo pipefail
+          if [[ "${RUST_FALLBACK:-0}" == "1" ]]; then
+            python3 - tools/build-spes-metal-macos.sh <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          s = s.replace('rust-version = "1.98"\n', '')
+          s = s.replace('cargo +1.98.0 build', 'cargo +stable build')
+          p.write_text(s)
+          PY
+          fi
+
+          which llvm-as cmake ninja
+          llvm-as --version
+
+          bash tools/build-spes-metal-macos.sh \
+            research/deps/iOSPlus10 \
+            research/deps/ios-flame \
+            research/deps/metal2vulkan \
+            research/deps/sdks/iPhoneOS16.5.sdk \
+            research/turnip-build/libvulkan_freedreno.dylib
+
+      - name: Verify Mach-O dependencies, signatures & package artifact
+        run: |
+          set -euo pipefail
+          rm -rf out-gpu-metal
+          mkdir -p out-gpu-metal/bin
+          cp -R research/metal-build/stage/System/Library/Extensions/NegroniMetal.bundle out-gpu-metal/
+          cp research/metal-build/stage/redwood/bin/metalprobe \
+             research/metal-build/stage/redwood/bin/m2vtest \
+             research/metal-build/stage/redwood/bin/carenderprobe \
+             out-gpu-metal/bin/
+
+          BINS=(
+            out-gpu-metal/NegroniMetal.bundle/NegroniMetal
+            out-gpu-metal/NegroniMetal.bundle/libvulkan_freedreno.dylib
+            out-gpu-metal/bin/metalprobe
+            out-gpu-metal/bin/m2vtest
+            out-gpu-metal/bin/carenderprobe
+          )
+          for b in "${BINS[@]}"; do
+            file "$b"
+            otool -L "$b"
+            codesign --verify --verbose=2 "$b"
+          done
+
+          (cd out-gpu-metal && shasum -a 256 \
+            NegroniMetal.bundle/NegroniMetal \
+            NegroniMetal.bundle/libvulkan_freedreno.dylib \
+            NegroniMetal.bundle/Info.plist \
+            bin/metalprobe bin/m2vtest bin/carenderprobe > SHA256SUMS)
+          ls -lh out-gpu-metal/NegroniMetal.bundle/ out-gpu-metal/bin/
+          cat out-gpu-metal/SHA256SUMS
+
+      - name: Upload A05s/SPES Metal GPU bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: a05s-gpu-metal
+          path: out-gpu-metal/
+          if-no-files-found: error
