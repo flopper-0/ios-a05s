@@ -1,0 +1,258 @@
+name: gpu-hakios-metal
+
+on:
+  workflow_dispatch:
+    inputs:
+      highest_bank_bit:
+        description: Adreno 610 highest_bank_bit (14 for SM-A057G & spes)
+        default: "14"
+
+jobs:
+  build-hakios-metal:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode & install build dependencies
+        run: |
+          set -euo pipefail
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          /usr/bin/clang --version
+
+          brew install bison flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+
+          mkdir -p research/hakios-build
+          python3 -m venv research/hakios-build/venv
+          research/hakios-build/venv/bin/pip install --upgrade pip
+          research/hakios-build/venv/bin/pip install meson ninja mako pyyaml packaging
+
+      - name: Fetch pinned hakios-metal (common), iPhoneOS16.5.sdk, and Mesa 25.0.7
+        run: |
+          set -euo pipefail
+          mkdir -p research/deps research/hakios-build
+
+          # 1. oosexgang/hakios-xnu-kernel common @ 62e09f850f1f713192228cb9031da256033ede93
+          #    Sparse checkout of components/metal/plugin only (pure C/C++/ObjC + AIR/ir3 Mesa patches).
+          HAKIOS_SHA=62e09f850f1f713192228cb9031da256033ede93
+          git init -q research/deps/hakios-xnu-kernel
+          git -C research/deps/hakios-xnu-kernel remote add origin https://github.com/oosexgang/hakios-xnu-kernel.git
+          git -C research/deps/hakios-xnu-kernel config core.sparseCheckout true
+          printf 'components/metal/plugin/\n' > research/deps/hakios-xnu-kernel/.git/info/sparse-checkout
+          git -C research/deps/hakios-xnu-kernel fetch --depth 1 --filter=blob:none origin "$HAKIOS_SHA"
+          git -C research/deps/hakios-xnu-kernel checkout -q FETCH_HEAD
+
+          # 2. Theos iPhoneOS16.5.sdk (exports private Metal.framework _MTLDevice / _MTL* classes)
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git research/deps/sdks
+          git -C research/deps/sdks sparse-checkout set iPhoneOS16.5.sdk
+
+          # 3. Mesa 25.0.7 source archive (SHA-256 verified)
+          MESA_TAR=research/hakios-build/mesa-25.0.7.tar.xz
+          MESA_SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+          curl -fSL -o "$MESA_TAR" https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+          echo "$MESA_SHA256  $MESA_TAR" | shasum -a 256 -c -
+
+      - name: Apply Adreno 610 port patches to hakios-metal and Mesa 25.0.7
+        env:
+          HBB: ${{ inputs.highest_bank_bit }}
+        run: |
+          set -euo pipefail
+          PLUGIN=research/deps/hakios-xnu-kernel/components/metal/plugin
+          MESA_DIR=research/hakios-build/mesa-25.0.7
+
+          find_patch() {
+            for p in "xnu-patches/$1" "patches/$1" "$1"; do
+              if [ -f "$p" ]; then
+                echo "$p"
+                return 0
+              fi
+            done
+            echo "ERROR: missing required patch $1 (expected in xnu-patches/ or patches/)" >&2
+            return 1
+          }
+
+          HM_PATCH=$(find_patch hakios-metal-a610.patch)
+          HBB_PATCH=$(find_patch mesa-25.0.7-a610-hbb14.patch)
+          echo "Using patches: $HM_PATCH , $HBB_PATCH"
+
+          # 1. Patch hakios-metal for Adreno 610 (0x06010001 / a6xx_gen1_low) + RedwoodGPU + iOS 16.7.16
+          patch -s --no-backup-if-mismatch -d "$PLUGIN" -p1 < "$HM_PATCH"
+
+          # 2. Unpack Mesa 25.0.7 and apply hakios's 7 AIR/ir3/Darwin patches + A610 HBB=14 patch
+          rm -rf "$MESA_DIR" research/hakios-build/build-arm64
+          tar -xJf research/hakios-build/mesa-25.0.7.tar.xz -C research/hakios-build
+          for p in air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch \
+                   ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch; do
+            echo "Applying Mesa patch: $p"
+            patch -s --no-backup-if-mismatch -d "$MESA_DIR" -p1 < "$PLUGIN/tools/mesa/$p"
+          done
+          patch -s --no-backup-if-mismatch -d "$MESA_DIR" -p1 < "$HBB_PATCH"
+
+          # Allow workflow_dispatch highest_bank_bit override if user passed something other than 14
+          if [ "$HBB" != "14" ]; then
+            python3 - "$MESA_DIR/src/freedreno/common/freedreno_devices.py" "$HBB" <<'PY'
+          import sys
+          p, hbb = sys.argv[1], int(sys.argv[2])
+          s = open(p, "r", encoding="utf-8").read()
+          old = "        fibers_per_sp = 128 * 16,\n        highest_bank_bit = 14,\n        ubwc_swizzle = 0x7,"
+          new = f"        fibers_per_sp = 128 * 16,\n        highest_bank_bit = {hbb},\n        ubwc_swizzle = 0x7,"
+          assert s.count(old) == 1
+          open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+          print(f"Overrode A610 highest_bank_bit to {hbb}")
+          PY
+          fi
+
+          # Copy hakios's AIR frontend and hakios-drm stand-in into Mesa tree
+          rm -rf "$MESA_DIR/src/compiler/air" "$MESA_DIR/src/hakios-drm"
+          cp -R "$PLUGIN/tools/mesa/air" "$MESA_DIR/src/compiler/air"
+          cp -R "$PLUGIN/tools/mesa/hakios-drm" "$MESA_DIR/src/hakios-drm"
+
+      - name: Cross-build Mesa 25.0.7 AIR + ir3 + NIR + FDL static archives for iOS arm64
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/research/hakios-build/venv/bin:$PATH"
+          SDK="$PWD/research/deps/sdks/iPhoneOS16.5.sdk"
+          PLUGIN="$PWD/research/deps/hakios-xnu-kernel/components/metal/plugin"
+          MESA_DIR="$PWD/research/hakios-build/mesa-25.0.7"
+          MESA_BUILD="$PWD/research/hakios-build/build-arm64"
+
+          cat > research/hakios-build/cross-arm64.ini <<INI
+          [binaries]
+          c = ['/usr/bin/clang', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+          cpp = ['/usr/bin/clang++', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
+          objc = ['/usr/bin/clang', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+          ar = 'ar'
+          ranlib = 'ranlib'
+          strip = 'strip'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+
+          meson setup "$MESA_BUILD" "$MESA_DIR" \
+            --cross-file research/hakios-build/cross-arm64.ini \
+            --wrap-mode=nofallback \
+            --prefix=/redwood --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
+            -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
+            -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+            -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dgallium-xa=disabled \
+            -Dlmsensors=disabled -Dbuild-tests=false
+
+          ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
+            on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
+            "$PLUGIN/tools/kernels.mk" | tr -s ' \t\n' ' ')"
+          echo "Building Mesa compiler archives: $ARCHIVES"
+          ninja -C "$MESA_BUILD" -j"$(sysctl -n hw.ncpu)" $ARCHIVES
+          for a in $ARCHIVES; do
+            test -s "$MESA_BUILD/$a"
+          done
+          ls -lh $(for a in $ARCHIVES; do echo "$MESA_BUILD/$a"; done)
+
+      - name: Build libhakios-metal.a, hakios-metal-probe, and HakiosMetal.bundle (arm64)
+        run: |
+          set -euo pipefail
+          SDK="$PWD/research/deps/sdks/iPhoneOS16.5.sdk"
+          PLUGIN="$PWD/research/deps/hakios-xnu-kernel/components/metal/plugin"
+          MESA_DIR="$PWD/research/hakios-build/mesa-25.0.7"
+          MESA_BUILD="$PWD/research/hakios-build/build-arm64"
+
+          IOS_CXX_CMD="/usr/bin/clang++ -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot $SDK -D_DARWIN_C_SOURCE"
+
+          # Verify Mesa compiler -D flags extracted from build.ninja are non-empty
+          MESA_DEFS=$(grep -s -m1 -A4 '^build src/freedreno/ir3/libfreedreno_ir3.a.p/ir3.c.o:' "$MESA_BUILD/build.ninja" \
+            | grep -m1 ' ARGS = ' | tr ' ' '\n' | grep '^-D' | tr '\n' ' ')
+          echo "Extracted IOS_MESA_DEFS: $MESA_DEFS"
+          test -n "$MESA_DEFS"
+
+          # Build libhakios-metal.a and hakios-metal-probe via upstream Makefile
+          make -C "$PLUGIN" ios \
+            MESA=1 \
+            IOS_ARCH=arm64 \
+            SDK="$SDK" \
+            IOS_MESA_SRC="$MESA_DIR" \
+            IOS_MESA_BUILD="$MESA_BUILD" \
+            IOS_CXX="$IOS_CXX_CMD" \
+            IOS_AR="ar rcs" \
+            -j"$(sysctl -n hw.ncpu)"
+
+          # Build exact Mesa archive + system lib link list (matches tools/compiler.mk HAKIOS_METAL_IOS_MESA_LIBS)
+          ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
+            on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
+            "$PLUGIN/tools/kernels.mk" | tr -s ' \t\n' ' ')"
+          MESA_LIBS=""
+          for a in $ARCHIVES; do
+            MESA_LIBS="$MESA_LIBS $MESA_BUILD/$a"
+          done
+          MESA_LIBS="$MESA_LIBS -lz -lm"
+          echo "MESA_LIBS: $MESA_LIBS"
+
+          # Stage HakiosMetal.bundle and bin/hakios-metal-probe
+          rm -rf out-hakios-metal
+          mkdir -p out-hakios-metal/HakiosMetal.bundle out-hakios-metal/bin
+
+          # Link HakiosMetal.bundle/HakiosMetal (pure two-level namespace, LC_DYLD_CHAINED_FIXUPS, MRC)
+          /usr/bin/clang \
+            -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
+            -O2 -fno-objc-arc -bundle -Wl,-fixup_chains \
+            -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
+            -I"$PLUGIN/include" -I"$PLUGIN/plugin" \
+            -o out-hakios-metal/HakiosMetal.bundle/HakiosMetal \
+            "$PLUGIN/plugin/HakiosMetalCA.m" \
+            "$PLUGIN/plugin/ca_paths.c" \
+            "$PLUGIN/out/ios/libhakios-metal.a" \
+            $MESA_LIBS -lc++
+
+          cp "$PLUGIN/plugin/HakiosMetal.plist" out-hakios-metal/HakiosMetal.bundle/Info.plist
+          cp "$PLUGIN/out/ios/hakios-metal-probe" out-hakios-metal/bin/hakios-metal-probe
+
+          # Ad-hoc codesign both iOS binaries
+          for bin in out-hakios-metal/HakiosMetal.bundle/HakiosMetal out-hakios-metal/bin/hakios-metal-probe; do
+            codesign --force --sign - "$bin"
+            echo "=== Verify $bin ==="
+            file "$bin"
+            test "$(lipo -archs "$bin")" = "arm64"
+            otool -L "$bin"
+            if otool -L "$bin" | grep -E '/opt/homebrew|/usr/local'; then
+              echo "ERROR: host library leaked into $bin" >&2
+              exit 1
+            fi
+            if ! otool -l "$bin" | grep -q LC_DYLD_CHAINED_FIXUPS; then
+              echo "ERROR: $bin missing LC_DYLD_CHAINED_FIXUPS" >&2
+              exit 1
+            fi
+            if nm -m "$bin" | grep -q dyld_stub_binder; then
+              echo "ERROR: $bin references dyld_stub_binder" >&2
+              exit 1
+            fi
+            echo "  PASS: thin arm64 + LC_DYLD_CHAINED_FIXUPS + no dyld_stub_binder"
+          done
+
+          (cd out-hakios-metal && shasum -a 256 \
+            HakiosMetal.bundle/HakiosMetal \
+            HakiosMetal.bundle/Info.plist \
+            bin/hakios-metal-probe > SHA256SUMS)
+          cat out-hakios-metal/SHA256SUMS
+          ls -lh out-hakios-metal/HakiosMetal.bundle/ out-hakios-metal/bin/
+
+      - name: Upload a05s-hakios-metal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a05s-hakios-metal
+          path: out-hakios-metal
+          retention-days: 30
