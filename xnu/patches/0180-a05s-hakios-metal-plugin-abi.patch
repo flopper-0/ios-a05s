@@ -1,0 +1,29 @@
+A05s: Select HakiosMetal native Adreno 610 Metal plug-in via spesmetal=2.
+
+Extends SweetFramebuffer's IOAcceleratorES Metal plug-in selection (0156):
+  - spesmetal=0 (default): no Metal plug-in (EAGL / OpenGL ES)
+  - spesmetal=1: NegroniMetal / NegroniMTLDevice (metal2vulkan + Turnip)
+  - spesmetal=2: HakiosMetal / HakiosMetalDevice (native AIR -> NIR -> ir3 -> A610 PM4)
+
+RedwoodGPU already implements every msm DRM selector (0x09, 0x40..0x4b) and
+kRedwoodSurface (0x7e, 40-byte struct + kRedwoodDescribe) required by hakios-metal,
+so no GPU user-client ABI changes are needed.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -568,10 +568,14 @@
+ 		if (metal == 1) {
+ 			accel->setProperty("MetalPluginName", "NegroniMetal");
+ 			accel->setProperty("MetalPluginClassName", "NegroniMTLDevice");
++		} else if (metal == 2) {
++			accel->setProperty("MetalPluginName", "HakiosMetal");
++			accel->setProperty("MetalPluginClassName", "HakiosMetalDevice");
+ 		}
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+ 			IOLog("SPES FB: IOAcceleratorES published (%s)\n",
++			    metal == 2 ? "Metal plug-in HakiosMetal named" :
+ 			    metal == 1 ? "Metal plug-in NegroniMetal named" : "no Metal plug-in named");
+ 		}
+ 	}
