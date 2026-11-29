@@ -91,8 +91,10 @@ jobs:
           HBB: ${{ inputs.highest_bank_bit }}
         run: |
           set -euo pipefail
-          # Keep Darwin endian.h / dlfcn.h visible when flex-generated lexers define _POSIX_C_SOURCE,
-          # and honor inputs.highest_bank_bit (14 on SM-A057G & spes).
+          # 1. Keep Darwin endian.h / dlfcn.h visible when flex-generated lexers define _POSIX_C_SOURCE.
+          # 2. Honor inputs.highest_bank_bit (14 on SM-A057G & spes).
+          # 3. Force LC_DYLD_CHAINED_FIXUPS on Xcode 16 ld_prime: Meson passes -Wl,-undefined,dynamic_lookup
+          #    which causes ld_prime on iOS 16 to drop chained fixups and emit dyld_stub_binder.
           python3 - tools/build-spes-turnip-macos.sh "$HBB" <<'PY'
           import sys
           from pathlib import Path
@@ -104,6 +106,26 @@ jobs:
           if new not in s:
               assert s.count(old) == 3, f"expected 3 occurrences, got {s.count(old)}"
               s = s.replace(old, new)
+          old_ld = "['-Wl,-ios_version_min,16.0']"
+          new_ld = "['-Wl,-ios_version_min,16.0', '-Wl,-fixup_chains']"
+          if new_ld not in s:
+              assert s.count(old_ld) == 2, f"expected 2 link_args, got {s.count(old_ld)}"
+              s = s.replace(old_ld, new_ld)
+          ninja_line = 'ninja -C "$b/build" -j"$(sysctl -n hw.ncpu)" src/freedreno/vulkan/libvulkan_freedreno.dylib'
+          strip_step = (
+              'python3 - "$b/build/build.ninja" <<\'STRIPPY\'\n'
+              'import re, sys\n'
+              'from pathlib import Path\n'
+              'bn = Path(sys.argv[1])\n'
+              'txt = bn.read_text()\n'
+              'new_txt, n = re.subn(r"(?:-Wl,-undefined,dynamic_lookup|-undefined\\s+dynamic_lookup)", "", txt)\n'
+              'bn.write_text(new_txt)\n'
+              'print(f"turnip build.ninja: stripped {n} dynamic_lookup flag(s) to preserve LC_DYLD_CHAINED_FIXUPS")\n'
+              'STRIPPY\n'
+              + ninja_line
+          )
+          assert s.count(ninja_line) == 1, "ninja_line anchor not found"
+          s = s.replace(ninja_line, strip_step, 1)
           if hbb != 14:
               old_hbb = "modified.highest_bank_bit = 14;"
               assert old_hbb in s
