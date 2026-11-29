@@ -1,0 +1,602 @@
+A05s: Entitlement privileges (app launch fix), GPU MX-before-CX rail order, and @2x 3:2 scaled display.
+
+1. Entitlement-backed Sandbox privileges (bsd/kern/sweet_amfi.c):
+   - Ports FiiO JM21 / HackiOS kern_minimac.c's 40-entry privilege table (privs=1 default,
+     privs=0 restores PRIV_WORK_INTERVAL-only). Grants PRIV_SETPRIORITY_DARWIN_ROLE,
+     PRIV_VM_JETSAM, PRIV_VM_PRESSURE, PRIV_PROC_CPUMON_OVERRIDE, PRIV_GLOBAL_PROC_INFO,
+     and network/skywalk/VFS privileges when the calling process holds the matching Apple
+     entitlement. Fixes RunningBoard foreground promotion failures on first app tap.
+2. SM6225 Adreno 610 RPM rail sequence (bsd/dev/sweet_touch.c):
+   - Raises MX (rwmx=256 NOM for >900 MHz) strictly BEFORE CX (rwcx) so PM6125 vdd_mx
+     always stays >= vdd_cx during PLL0/high-clock ramps (matching FiiO JM21).
+3. Opt-in @2x render scale (fbscale=2: 750x1624 -> 1080x2400 exact 3:2 bilinear) & scanout safety:
+   - SweetFramebuffer.cpp + SweetSurface.{h,cpp}: when fbscale=2 is passed, presents the
+     iPhone X 375x812 pt layout at @2x (750x1624, 2.25x fewer pixels for Metal/EAGL on
+     Adreno 610), upscaling the centered 720x1600 crop 3:2 across 3 Gold threads into
+     double-buffered VIG0 scanout slots (9 & 10) for tear-free hardware vsync flips.
+   - Updates /chosen/display-scale, /product/artwork-scale-factor, disp0 canvas size,
+     GetDotPitch, and refreshes MobileGestalt's cache cleanly in vfs_syscalls.c on scale boot.
+   - Defaults sweetfb_imm=0 (opt-in sweetfb_imm=1) to prevent overwriting a surface before
+     MDP VIG0 latches CTL_FLUSH at vsync.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -28,6 +28,7 @@
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
++#include <sys/kauth.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+@@ -425,11 +426,61 @@
+ 
+ /*
+  * Privileges for non-root processes come from MAC policies (priv_check_cred
+- * -> mac_priv_grant); on iOS Sandbox/AMFI grant them. Without a grant UIKit
+- * apps die in CoreAnimation setup: work_interval_create(CA_CLIENT) needs
+- * PRIV_WORK_INTERVAL ("Failed to create work interval", SpringBoard).
+- * Grant that one; log the first denial of each other privilege per process.
+- */
++ * -> mac_priv_grant); on iOS Sandbox/AMFI grant them based on Apple
++ * entitlements. Without PRIV_WORK_INTERVAL UIKit dies in CoreAnimation setup;
++ * without PRIV_SETPRIORITY_DARWIN_ROLE, PRIV_VM_JETSAM, PRIV_GLOBAL_PROC_INFO
++ * and PRIV_PROC_CPUMON_OVERRIDE, RunningBoard cannot promote launched apps to
++ * foreground Darwin roles (causing first-tap blurred-screen stalls).
++ * Ported from FiiO JM21 / HackiOS kern_minimac.c; boot-arg privs=0 restores
++ * PRIV_WORK_INTERVAL-only behavior.
++ */
++static const struct {
++	int         priv;
++	const char *entitlement;
++} sweet_sandbox_privileges[] = {
++	{ PRIV_PROC_UUID_POLICY, "com.apple.private.kernel.uuid-policy" },
++	{ PRIV_GLOBAL_PROC_INFO, "com.apple.private.kernel.global-proc-info" },
++	{ PRIV_SYSTEM_OVERRIDE, "com.apple.private.kernel.system-override" },
++	{ PRIV_HW_DEBUG_DATA, "com.apple.private.kernel.hw-debug-data" },
++	{ PRIV_SELECTIVE_FORCED_IDLE, "com.apple.private.kernel.selective-forced-idle" },
++	{ PRIV_DARKBOOT, "com.apple.private.kernel.darkboot" },
++	{ PRIV_AUDIO_LATENCY, "com.apple.private.kernel.audio_latency" },
++	{ PRIV_KTRACE_BACKGROUND, "com.apple.private.kernel.ktrace-background" },
++	{ PRIV_SETPRIORITY_DARWIN_ROLE, "com.apple.private.kernel.setpriority-darwin-role" },
++	{ PRIV_PACKAGE_EXTENSIONS, "com.apple.private.kernel.set-package-extensions" },
++	{ PRIV_TRIM_ACTIVE_FILE, "com.apple.private.apfs.trim-active-file" },
++	{ PRIV_PROC_CPUMON_OVERRIDE, "com.apple.private.kernel.override-cpumon" },
++	{ PRIV_VM_PRESSURE, "vm-pressure-level" },
++	{ PRIV_VM_JETSAM, "com.apple.private.kernel.jetsam" },
++	{ PRIV_NET_PRIVILEGED_TRAFFIC_CLASS, "com.apple.private.network.privileged-traffic-class" },
++	{ PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
++	{ PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control" },
++	{ PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics" },
++	{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
++	{ PRIV_NET_RESTRICTED_AWDL, "com.apple.private.network.awdl.restricted" },
++	{ PRIV_NET_QOSMARKING_POLICY_OVERRIDE, "com.apple.private.network.qos-marking-policy-override" },
++	{ PRIV_NET_RESTRICTED_MULTIPATH_EXTENDED, "com.apple.developer.networking.multipath_extended" },
++	{ PRIV_NET_RESTRICTED_ROUTE_NC_READ, "com.apple.developer.networking.route_nc_read" },
++	{ PRIV_NET_VALIDATED_RESOLVER, "com.apple.private.validated-resolver" },
++	{ PRIV_NET_CUSTOM_PROTOCOL, "com.apple.developer.networking.custom-protocol" },
++	{ PRIV_NET_PRIVILEGED_NECP_DROP_ALL_BYPASS, "com.apple.private.necp.drop_all_bypass" },
++	{ PRIV_NET_PRIVILEGED_IPSEC_WAKE_PACKET, "com.apple.private.network.ipsec-wake-packet" },
++	{ PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port" },
++	{ PRIV_NETINET_TCP_KA_OFFLOAD, "com.apple.developer.networking.tcp_ka_offload" },
++	{ PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe" },
++	{ PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe" },
++	{ PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if" },
++	{ PRIV_SKYWALK_REGISTER_FLOW_SWITCH, "com.apple.private.skywalk.register-flow-switch" },
++	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
++	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++	{ PRIV_VFS_OPEN_BY_ID, "com.apple.private.vfs.open-by-id" },
++	{ PRIV_VFS_MOVE_DATA_EXTENTS, "com.apple.private.vfs.move-data-extents" },
++	{ PRIV_VFS_SNAPSHOT, "com.apple.private.vfs.snapshot" },
++	{ PRIV_VFS_DATALESS_RESOLVER, "com.apple.private.vfs.dataless-resolver" },
++	{ PRIV_VFS_SETSIZE, "com.apple.private.vfs.setsize" },
++};
++static TUNABLE(uint32_t, sweet_sandbox_by_entitlement, "privs", 1);
++
+ #define SWEET_PRIV_LOG_MAX      64
+ static struct {
+ 	int  priv;
+@@ -438,10 +489,24 @@
+ static int sweet_priv_logged_count;
+ 
+ static int
+-sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++sweet_sandbox_priv_grant(kauth_cred_t cred, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
++	}
++	if (sweet_sandbox_by_entitlement && cred == kauth_cred_get()) {
++		proc_t proc = current_proc();
++		void *ent = proc != NULL ? sweet_proc_entitlements(proc) : NULL;
++		if (ent != NULL) {
++			for (unsigned i = 0; i < sizeof(sweet_sandbox_privileges) / sizeof(sweet_sandbox_privileges[0]); i++) {
++				if (sweet_sandbox_privileges[i].priv == priv) {
++					if (sweet_entitlements_bool(ent, sweet_sandbox_privileges[i].entitlement)) {
++						return 0;
++					}
++					break;
++				}
++			}
++		}
+ 	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1574,17 +1574,18 @@
+ 		 */
+ 		/*
+ 		 * 1025 (VDD_L2_HIGH), 1114.8 MHz (HIGH_L1) and 1260 MHz (bin 0: 416; bin 235: SUPER_TURBO 464):
+-		 * VCO above 1.8 GHz needs rwmx >= SVS 128 (2.4 GHz), and 1260 MHz (2.52 GHz VCO) needs MX NOM 256.
++		 * Raise MX (rwmx=256 NOM for >900 MHz, matching FiiO JM21) strictly BEFORE raising CX (rwcx)
++		 * so PM6125 vdd_mx stays >= vdd_cx throughout the ramp and GPU SRAM/PLL0 keep full margin.
+ 		 */
+ 		uint32_t corner = gpu_mhz == 600 ? 192u : gpu_mhz == 785 ? 256u : gpu_mhz == 1025 ? 384u :
+ 		    (gpu_mhz == 1260 && gpu_bin != 0u) ? 464u : 416u;
+-		uint32_t mx_lvl = gpu_mhz >= 1200 ? 256u : gpu_mhz > 900 ? 128u : 0u;
++		uint32_t mx_lvl = gpu_mhz > 900 ? 256u : 0u;
++		if (mx_lvl != 0u && spes_rpm_kvp(0, 0x786d7772u /* "rwmx" */, 0, 0x6c766c76u /* "vlvl" */, mx_lvl) != 0) {
++			printf("SPES GPU: MX level %u not acked; stopping\n", mx_lvl);
++			return;
++		}
+ 		if (spes_rpm_kvp(0, 0x78637772u /* "rwcx" */, 0, 0x6c766c76u /* "vlvl" */, corner) != 0) {
+ 			printf("SPES GPU: CX corner %u not acked; stopping\n", corner);
+-			return;
+-		}
+-		if (mx_lvl != 0u && spes_rpm_kvp(0, 0x786d7772u /* "rwmx" */, 0, 0x6c766c76u, mx_lvl) != 0) {
+-			printf("SPES GPU: MX level %u not acked; stopping\n", mx_lvl);
+ 			return;
+ 		}
+ 		uint32_t vco_khz = gpu_mhz == 1115 ? 2229600u : gpu_mhz * 2000u, l = vco_khz / 19200u,
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14861,12 +14861,27 @@
+ 	 * HasExtendedColorDisplay from the iPhone X's P3, though the ADT says sRGB: likely the
+ 	 * cached answer. MobileGestalt recomputes a missing cache from the device tree.
+ 	 */
++	static const char mg_path[] =
++	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/"
++	    "Library/Caches/com.apple.MobileGestalt.plist";
++	static const char mg_prev[] =
++	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/"
++	    "Library/Caches/com.apple.MobileGestalt.plist.prev";
+ 	int mgreset = 0, mgrestore = 0;
++	uint32_t fbscale = 0;
+ 	(void)PE_parse_boot_argn("sweetmgreset", &mgreset, sizeof(mgreset));
+ 	(void)PE_parse_boot_argn("sweetmgrestore", &mgrestore, sizeof(mgrestore));
++	(void)PE_parse_boot_argn("fbscale", &fbscale, sizeof(fbscale));
+ 	if (mgreset == 1 || mgrestore == 1) {
+-		sweet_move_aside("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/"
+-		    "Library/Caches/com.apple.MobileGestalt.plist", mgreset, mgrestore, "MG", ".bak");
+-	}
+-}
+-#endif
++		sweet_move_aside(mg_path, mgreset, mgrestore, "MG", ".bak");
++	} else if (mgreset == 2 || (is_a05s && (fbscale == 2u || fbscale == 3u))) {
++		/* Preserve original .bak once, then rotate current cache aside so scale changes apply immediately. */
++		sweet_move_aside(mg_path, 1, 0, "MG", ".bak");
++		int err = renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(mg_path),
++		    AT_FDCWD, CAST_USER_ADDR_T(mg_prev), UIO_SYSSPACE, 0);
++		if (err == 0) {
++			printf("A05S MG: MobileGestalt cache refreshed for fbscale=%u\n", fbscale);
++		}
++	}
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -79,6 +79,9 @@
+ #define A05S_SCANOUT_BASE       0x82000000ull   /* 4 GB A05s: 0x82000000..0x8E000000 below XNU 0x90000000 */
+ #define SWEET_SCANOUT_SLOT      0x01000000ull   /* 16 MB, a 1125x2436 BGRA surface fits */
+ #define SWEET_SCANOUT_SLOTS     12
++#define SWEET_SCANOUT_USER_MAX  9       /* slots 0..8 for screen IOSurfaces; 9..10 for fbscale=2 double-buffer */
++#define SWEET_SCANOUT_SCALE0    9
++#define SWEET_SCANOUT_SCALE1    10
+ #define SWEET_SCANOUT_BLACK     11
+ 
+ /* Platform-aware scanout pool base (0x82000000 on A05s, 0x90000000 on spes). */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -152,8 +152,8 @@
+ {
+ 	int slot = -1;
+ 	IOLockLock(sweet_surface_lock);
+-	for (int i = 0; i < SWEET_SCANOUT_SLOTS && slot < 0; i++) {
+-		if (i != SWEET_SCANOUT_BLACK && !(sweet_scanout_used & (1u << i))) {
++	for (int i = 0; i < SWEET_SCANOUT_USER_MAX && slot < 0; i++) {
++		if (!(sweet_scanout_used & (1u << i))) {
+ 			sweet_scanout_used |= 1u << i;
+ 			slot = i;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -75,6 +75,7 @@
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -118,6 +119,9 @@
+  */
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
++#define SWEET_FB_POINTS_W               375
++#define SWEET_FB_POINTS_H               812
++#define SWEET_FB_SCALE_WORKERS          3       /* presenter + 2 Gold helper threads for 3:2 @2x upscale */
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -183,6 +187,27 @@
+ 	uint32_t      fDirectFrames, fCopiedFrames;
+ 	IOMemoryMap  *fBlack;           /* a black panel frame in the scanout pool: display off is a flip */
+ 	uint64_t      fBlackPhys;
++	/* fbscale=2 (750x1624 @2x -> 1080x2400 exact 3:2 bilinear upscale into VIG0 double-buffer). */
++	uint32_t      fScale;           /* 3 = native 1125x2436 1:1 direct scanout, 2 = 750x1624 scaled 3:2 */
++	IOMemoryMap  *fScaleMap[2];
++	uintptr_t     fScaleVA[2];
++	uint64_t      fScalePhys[2];
++	uint32_t      fScaleFlip;
++	uint32_t     *fScaleRowBuf[SWEET_FB_SCALE_WORKERS];
++	IOLock       *fScaleLock;
++	uint32_t      fScaleGen;
++	uint32_t      fScaleBusy;
++	uint32_t      fScaleHelpers;
++	const uint8_t *fScaleSrc;
++	uint32_t      fScaleSrcBpr;
++	bool          fScaleNeedsInv;
++	uint8_t      *fScaleDst;
++	uint32_t      fScaleDstBpr;
++	struct ScaleArg { AppleCLCD *fb; uint32_t worker; };
++	ScaleArg      fScaleArgs[SWEET_FB_SCALE_WORKERS];
++	static void   scaleHelperMain(void *arg, wait_result_t result);
++	void          scaleBand(uint32_t worker, uint32_t pairBegin, uint32_t pairEnd);
++	bool          scalePresent(const uint8_t *rec, SweetSurface **surfaces);
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
+ 	/*
+@@ -297,15 +322,46 @@
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	uint32_t reqScale = 3;
++	(void)PE_parse_boot_argn("fbscale", &reqScale, sizeof(reqScale));
++	fScale = 3;
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
++	if (!native && reqScale == 2 && fWidth == 1080 && fHeight == 2400) {
++		/*
++		 * @2x iPhone X canvas (375x812 pt = 750x1624 px, 2.25x fewer GPU pixels).
++		 * Centered 720x1600 crop (x0=15, y0=12) scales exactly 3:2 onto 1080x2400.
++		 */
++		fScale = 2;
++		fLogicalW = SWEET_FB_POINTS_W * 2;
++		fLogicalH = SWEET_FB_POINTS_H * 2;
++		fOffX = (int32_t)((fLogicalW - 720) / 2);
++		fOffY = (int32_t)((fLogicalH - 1600) / 2);
++		static const char *const places[][2] = {
++			{ "/chosen", "display-scale" },
++			{ "/product", "artwork-scale-factor" },
++		};
++		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
++			IORegistryEntry *node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
++			if (node != NULL) {
++				node->setProperty(places[i][1], &fScale, sizeof(fScale));
++				node->release();
++			}
++		}
++		if (provider != NULL) {
++			provider->setProperty("canvas-width", &fLogicalW, sizeof(fLogicalW));
++			provider->setProperty("canvas-height", &fLogicalH, sizeof(fLogicalH));
++		}
++	} else if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+-	}
+-	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned for the MDP fetch (Topaz 0114) */
+-	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+-	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned for the MDP fetch (Topaz 0114) */
++		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
++		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	} else {
++		fOffX = 0;
++		fOffY = 0;
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -330,7 +386,10 @@
+ 		IOLog("SWEET FB: MDP VIG0 src %#x stride %#x (panel %#llx, %u bytes a row): direct scanout %s\n",
+ 		    fBootSrc, fBootStride, fPhys, fRowBytes, fDirect ? "on" : "off");
+ 		if (fDirect) {
+-			sweet_scanout_set_geometry(fLogicalW, fLogicalH);
++			/* @2x scales in CPU from cached screen surfaces into VIG0 double-buffer slots 9..10. */
++			if (fScale != 2) {
++				sweet_scanout_set_geometry(fLogicalW, fLogicalH);
++			}
+ 			/*
+ 			 * Display off used to blacken panel memory with the processor while the pipe scanned
+ 			 * it: the dark visibly crept down the screen. A ready black frame is shown instead.
+@@ -348,6 +407,41 @@
+ 					__asm__ volatile ("dc cvac, %0" : : "r" (line));
+ 				}
+ 				__asm__ volatile ("dsb sy" ::: "memory");
++			}
++			if (fScale == 2 && (uint64_t)fRowBytes * fHeight <= SWEET_SCANOUT_SLOT) {
++				static const uint32_t slots[2] = { SWEET_SCANOUT_SCALE0, SWEET_SCANOUT_SCALE1 };
++				for (unsigned i = 0; i < 2; i++) {
++					uint64_t pa = sweet_scanout_base() + (uint64_t)slots[i] * SWEET_SCANOUT_SLOT;
++					IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(pa,
++					    (uint64_t)fRowBytes * fHeight, kIODirectionInOut);
++					fScaleMap[i] = smd != NULL ? smd->map(kIOMapWriteCombineCache) : NULL;
++					OSSafeReleaseNULL(smd);
++					if (fScaleMap[i] != NULL) {
++						fScaleVA[i] = (uintptr_t)fScaleMap[i]->getVirtualAddress();
++						fScalePhys[i] = pa;
++						bzero((void *)fScaleVA[i], (size_t)fRowBytes * fHeight);
++					}
++				}
++				__asm__ volatile ("dsb sy" ::: "memory");
++				fScaleLock = IOLockAlloc();
++				for (unsigned w = 0; w < SWEET_FB_SCALE_WORKERS; w++) {
++					fScaleRowBuf[w] = (uint32_t *)IOMallocData((size_t)fWidth * 3 * sizeof(uint32_t));
++					fScaleArgs[w].fb = this;
++					fScaleArgs[w].worker = w;
++				}
++				if (fScaleLock != NULL && fScaleRowBuf[0] != NULL) {
++					for (unsigned w = 1; w < SWEET_FB_SCALE_WORKERS; w++) {
++						thread_t ht;
++						if (fScaleRowBuf[w] != NULL &&
++						    kernel_thread_start(&AppleCLCD::scaleHelperMain, &fScaleArgs[w], &ht) == KERN_SUCCESS) {
++							thread_deallocate(ht);
++							fScaleHelpers++;
++						}
++					}
++				}
++				IOLog("SWEET FB: @2x 3:2 bilinear scaler ready (%ux%u -> %ux%u, double-buf=%d, helpers=%u)\n",
++				    fLogicalW, fLogicalH, fWidth, fHeight,
++				    fScalePhys[0] != 0 && fScalePhys[1] != 0, fScaleHelpers);
+ 			}
+ 		}
+ 	}
+@@ -1006,13 +1100,13 @@
+ 		fLastSwapAbs = swapNow;
+ 	}
+ 	/*
+-	 * Direct scanout uses hardware vsync-latched CTL_FLUSH (VIG0), so wake the presenter
+-	 * immediately on swap instead of delaying an extra full vsync period (sweetfb_imm=0 off).
++	 * Optional immediate presenter wake on swap (sweetfb_imm=1). Default off so VIG0's
++	 * vsync-latched scanout buffer cannot be overwritten before hardware latches CTL_FLUSH.
+ 	 */
+-	if (fDirect && fFlushTicks == 1) {
++	if (fDirect && fFlushTicks == 1 && fScale != 2) {
+ 		static int imm = -1;
+ 		if (imm < 0) {
+-			uint32_t v = 1;
++			uint32_t v = 0;
+ 			(void)PE_parse_boot_argn("sweetfb_imm", &v, sizeof(v));
+ 			imm = v != 0;
+ 		}
+@@ -1104,10 +1198,13 @@
+ 	if (!ready) {
+ 		return false;
+ 	}
++	if (fScale == 2 && scalePresent(rec, surfaces)) {
++		return true;
++	}
+ 	/* Serialize panel writes with power-off fading, never with the GPU wait. */
+ 	IOLockLock(fLock);
+ 	if (fPowerOff) { IOLockUnlock(fLock); return true; }
+-	if (fDirect && directPresent(rec, surfaces)) {
++	if (fDirect && fScale != 2 && directPresent(rec, surfaces)) {
+ 		IOLockUnlock(fLock);
+ 		return true;
+ 	}
+@@ -1200,6 +1297,188 @@
+ 	}
+ 	if (fDirect && ++fCopiedFrames <= 4) {
+ 		IOLog("SWEET FB: frame copied by the processor (%u shown directly so far)\n", fDirectFrames);
++	}
++	IOLockUnlock(fLock);
++	return true;
++}
++
++static inline uint32_t
++sweet_avg32(uint32_t a, uint32_t b)
++{
++	return (a & b) + (((a ^ b) & 0xfefefefeu) >> 1);
++}
++
++/*
++ * Exact 3:2 bilinear upscale of centered 720x1600 crop (x0=15, y0=12) from 750x1624 @2x
++ * onto 1080x2400 panel rows. Each worker writes into its own L1-resident 3-row strip and
++ * streams whole rows sequentially into write-combined scanout RAM (full 64-byte AXI bursts).
++ */
++void
++AppleCLCD::scaleBand(uint32_t worker, uint32_t pairBegin, uint32_t pairEnd)
++{
++	const uint8_t *srcBase = fScaleSrc;
++	uint32_t srcBpr = fScaleSrcBpr;
++	uint8_t *dstBase = fScaleDst;
++	uint32_t dstBpr = fScaleDstBpr;
++	uint32_t *buf = fScaleRowBuf[worker];
++	const uint32_t srcX0 = (uint32_t)fOffX;
++	const uint32_t srcY0 = (uint32_t)fOffY;
++
++	if (fScaleNeedsInv) {
++		uintptr_t start = (uintptr_t)(srcBase + (uint64_t)(srcY0 + pairBegin * 2) * srcBpr) & ~(uintptr_t)63;
++		uintptr_t end = (uintptr_t)(srcBase + (uint64_t)(srcY0 + pairEnd * 2) * srcBpr);
++		for (uintptr_t line = start; line < end; line += 64) {
++			__asm__ volatile ("dc civac, %0" : : "r" (line));
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++
++	for (uint32_t pair = pairBegin; pair < pairEnd; pair++) {
++		uint32_t sy = srcY0 + pair * 2;
++		const uint32_t *r0 = (const uint32_t *)(srcBase + (uint64_t)sy * srcBpr) + srcX0;
++		const uint32_t *r1 = (const uint32_t *)(srcBase + (uint64_t)(sy + 1) * srcBpr) + srcX0;
++		if (buf != NULL) {
++			uint32_t *d0 = buf;
++			uint32_t *d1 = buf + 1080;
++			uint32_t *d2 = buf + 2160;
++			for (uint32_t sx = 0, dx = 0; sx < 720; sx += 2, dx += 3) {
++				uint32_t a0 = r0[sx], a1 = r0[sx + 1];
++				uint32_t b0 = r1[sx], b1 = r1[sx + 1];
++				uint32_t aM = sweet_avg32(a0, a1);
++				uint32_t bM = sweet_avg32(b0, b1);
++				d0[dx] = a0;
++				d0[dx + 1] = aM;
++				d0[dx + 2] = a1;
++				d1[dx] = sweet_avg32(a0, b0);
++				d1[dx + 1] = sweet_avg32(aM, bM);
++				d1[dx + 2] = sweet_avg32(a1, b1);
++				d2[dx] = b0;
++				d2[dx + 1] = bM;
++				d2[dx + 2] = b1;
++			}
++			uint32_t dy = pair * 3;
++			memcpy(dstBase + (uint64_t)dy * dstBpr, d0, 1080 * 4);
++			memcpy(dstBase + (uint64_t)(dy + 1) * dstBpr, d1, 1080 * 4);
++			memcpy(dstBase + (uint64_t)(dy + 2) * dstBpr, d2, 1080 * 4);
++		} else {
++			uint32_t dy = pair * 3;
++			uint32_t *o0 = (uint32_t *)(dstBase + (uint64_t)dy * dstBpr);
++			uint32_t *o1 = (uint32_t *)(dstBase + (uint64_t)(dy + 1) * dstBpr);
++			uint32_t *o2 = (uint32_t *)(dstBase + (uint64_t)(dy + 2) * dstBpr);
++			for (uint32_t sx = 0, dx = 0; sx < 720; sx += 2, dx += 3) {
++				uint32_t a0 = r0[sx], a1 = r0[sx + 1];
++				uint32_t b0 = r1[sx], b1 = r1[sx + 1];
++				uint32_t aM = sweet_avg32(a0, a1);
++				uint32_t bM = sweet_avg32(b0, b1);
++				o0[dx] = a0; o0[dx + 1] = aM; o0[dx + 2] = a1;
++				o1[dx] = sweet_avg32(a0, b0); o1[dx + 1] = sweet_avg32(aM, bM); o1[dx + 2] = sweet_avg32(a1, b1);
++				o2[dx] = b0; o2[dx + 1] = bM; o2[dx + 2] = b1;
++			}
++		}
++	}
++}
++
++void
++AppleCLCD::scaleHelperMain(void *arg, wait_result_t)
++{
++	ScaleArg *sa = (ScaleArg *)arg;
++	AppleCLCD *fb = sa->fb;
++	uint32_t worker = sa->worker;
++	uint32_t seen = 0;
++
++	for (;;) {
++		IOLockLock(fb->fScaleLock);
++		while (fb->fScaleGen == seen) {
++			IOLockSleep(fb->fScaleLock, &fb->fScaleGen, THREAD_UNINT);
++		}
++		seen = fb->fScaleGen;
++		uint32_t workers = fb->fScaleHelpers + 1;
++		IOLockUnlock(fb->fScaleLock);
++
++		uint32_t begin = (800u * worker) / workers;
++		uint32_t end = (800u * (worker + 1)) / workers;
++		fb->scaleBand(worker, begin, end);
++
++		IOLockLock(fb->fScaleLock);
++		if (--fb->fScaleBusy == 0) {
++			IOLockWakeup(fb->fScaleLock, &fb->fScaleBusy, true);
++		}
++		IOLockUnlock(fb->fScaleLock);
++	}
++}
++
++/*
++ * Present a single full-screen 750x1624 @2x BGRA surface by upscaling 3:2 onto 1080x2400
++ * outside fLock, then flipping VIG0 to the completed double-buffer slot on hardware vsync.
++ */
++bool
++AppleCLCD::scalePresent(const uint8_t *rec, SweetSurface **surfaces)
++{
++	uint32_t mask = get32(rec, 0x104), layer = SWEET_FB_LAYERS, n = 0;
++
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++			layer = i;
++			n++;
++		}
++	}
++	if (n != 1 || surfaces[layer] == NULL) {
++		return false;
++	}
++	SweetSurface *s = surfaces[layer];
++	const uint8_t *a = rec + 0x64 + 16 * layer;
++	if (s == fSurface || s->bytesPerElement != 4 || s->width != fLogicalW || s->height != fLogicalH ||
++	    s->elementWidth != 1 || s->elementHeight != 1 || get32(a, 0) != 0 || get32(a, 4) != 0) {
++		return false;
++	}
++	uintptr_t srcVA = s->kernelAddress();
++	if (srcVA == 0 || s->memory == NULL ||
++	    (uint64_t)s->offset + (uint64_t)(fOffY + 1600) * s->bytesPerRow > s->memory->getLength()) {
++		return false;
++	}
++	bool useDoubleBuf = fDirect && fScalePhys[0] != 0 && fScalePhys[1] != 0;
++	uint32_t idx = fScaleFlip & 1u;
++	uint8_t *dst = useDoubleBuf ? (uint8_t *)fScaleVA[idx] : (uint8_t *)fPixels;
++	uint64_t dstPhys = useDoubleBuf ? fScalePhys[idx] : fBootSrc;
++	if (dst == NULL) {
++		return false;
++	}
++	fScaleSrc = (const uint8_t *)(srcVA + s->offset);
++	fScaleSrcBpr = s->bytesPerRow;
++	fScaleNeedsInv = (s->mapCache != kIOMapWriteCombineCache);
++	fScaleDst = dst;
++	fScaleDstBpr = fRowBytes;
++
++	uint32_t workers = (fScaleLock != NULL && fScaleHelpers > 0) ? fScaleHelpers + 1 : 1;
++	if (workers > 1) {
++		IOLockLock(fScaleLock);
++		fScaleBusy = fScaleHelpers;
++		fScaleGen++;
++		IOLockWakeup(fScaleLock, &fScaleGen, false);
++		IOLockUnlock(fScaleLock);
++		scaleBand(0, 0, 800u / workers);
++		IOLockLock(fScaleLock);
++		while (fScaleBusy != 0) {
++			IOLockSleep(fScaleLock, &fScaleBusy, THREAD_UNINT);
++		}
++		IOLockUnlock(fScaleLock);
++	} else {
++		scaleBand(0, 0, 800u);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	IOLockLock(fLock);
++	if (!fPowerOff) {
++		if (useDoubleBuf) {
++			scanFrom(dstPhys, fRowBytes, NULL);
++			fScaleFlip ^= 1u;
++		} else if (fDirect && fScanPhys != fBootSrc) {
++			scanFrom(fBootSrc, fBootStride, NULL);
++		}
++		if (++fDirectFrames <= 4 || (fDirectFrames % 600) == 0) {
++			IOLog("SWEET FB: @2x frame %u scaled 3:2 from surface %u -> %#llx\n",
++			    fDirectFrames, s->id, dstPhys);
++		}
+ 	}
+ 	IOLockUnlock(fLock);
+ 	return true;
+@@ -1607,7 +1886,7 @@
+ 		return kIOReturnSuccess;
+ 	}
+ 	case kSweetFBGetDotPitch:
+-		out[0] = SWEET_FB_DOT_PITCH;
++		out[0] = (uint64_t)SWEET_FB_DOT_PITCH * fFB->fLogicalW / SWEET_FB_LOGICAL_W;
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetCurrentAbsoluteTime:
