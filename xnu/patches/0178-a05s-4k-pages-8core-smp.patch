@@ -8,10 +8,11 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
 
 1. pexpert/pexpert/arm64/SWEET.h:
    - Drop __ARM_16K_PG__ so ARM_PGSHIFT=12, TCR_TG0/TG1=4KB, T0SZ/T1SZ=25 (39-bit VA).
-2. makedefs/MakeInc.def & osfmk/mach/arm/vm_param.h:
-   - Disable ARM_LARGE_MEMORY for SWEET (links at 39-bit TTBR1 0xfffffff007004000) and
+2. makedefs/MakeInc.def, osfmk/mach/arm/vm_param.h, zalloc.c, vm_compressor.c:
+   - Disable ARM_LARGE_MEMORY for SWEET (links at 39-bit TTBR1 0xfffffff007004000),
      use iOS's 63 GiB MACH_VM_MAX_ADDRESS_RAW (0x0000000FC0000000) so user VAs fit 39-bit
-     TTBR0 and pass pmap.c's 4K commpage nesting static_assert.
+     TTBR0 and pass pmap.c's 4K commpage nesting static_assert, and use iOS's 24 GiB
+     ZONE_MAP_VA_SIZE + max_mem compressor pool so kmem_range_init fits 39-bit kernel VA.
 3. osfmk/arm/pmap/pmap.h:
    - Bump BOOTSTRAP_TABLE_SIZE from 8 to 20 pages for >2 GiB RAM across 1 GiB L1 slots.
 4. osfmk/arm64/start.s, arm_vm_init.c, sweet_early.c:
@@ -68,6 +69,32 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
  #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
  #else
  #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -160,10 +160,10 @@
+ #define ZONE_GUARD_SPARSE       (64  * 1024)
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ 
+-#if XNU_PLATFORM_MacOSX
++#if XNU_PLATFORM_MacOSX && !defined(ARM64_BOARD_CONFIG_SWEET)
+ #define ZONE_MAP_MAX            (32ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+-#else /* XNU_PLATFORM_MacOSX */
++#else /* XNU_PLATFORM_MacOSX && !defined(ARM64_BOARD_CONFIG_SWEET) */
+ #define ZONE_MAP_MAX            (8ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif /* !XNU_PLATFORM_MacOSX */
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -811,7 +811,7 @@
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_SWEET)
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
 --- a/osfmk/arm/pmap/pmap.h
 +++ b/osfmk/arm/pmap/pmap.h
 @@ -112,7 +112,8 @@
