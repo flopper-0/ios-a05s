@@ -115,7 +115,40 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
  // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
  inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
-@@ -4093,16 +4096,21 @@
+@@ -3981,30 +3984,8 @@
+ // by 2^23 (exact: a float has 24 significant bits). A finite value round-trips exactly (tests/a6xx_test.cpp holds it
+ // to memcpy); NaN gives the quiet NaN, an infinity 0x7f800000 with its sign.
+ constexpr uint32_t fui(float f) {
+-    uint32_t sign = __builtin_signbit(f) ? 0x80000000u : 0u;
+-    if (f != f) {
+-        return 0x7fc00000u;
+-    }
+-    float a = f < 0 ? -f : f;
+-    if (a == 0.0f) {
+-        return sign;
+-    }
+-    if (a > 3.4028234663852886e38f) {
+-        return sign | 0x7f800000u;
+-    }
+-    int e = 127;
+-    while (a >= 2.0f) {
+-        a *= 0.5f;
+-        e++;
+-    }
+-    while (a < 1.0f && e > 1) {
+-        a *= 2.0f;
+-        e--;
+-    }
+-    if (a < 1.0f) {
+-        return sign | uint32_t(a * 8388608.0f);   // a denormal: exponent 0, the value is mantissa * 2^-149 = a * 2^-126
+-    }
+-    return sign | (uint32_t(e) << 23) | uint32_t((a - 1.0f) * 8388608.0f);
++    // Apple Clang 16 does not treat __builtin_signbit as constexpr; __builtin_bit_cast is constexpr in C++17.
++    return f != f ? 0x7fc00000u : __builtin_bit_cast(uint32_t, f);
+ }
+ 
+ // GRAS_CL_VPORT[0]'s six words for a Metal viewport, as turnip's tu6_emit_viewport computes them (tu_pipeline.cc:
+@@ -4093,16 +4074,21 @@
  // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
  // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
  constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
@@ -149,7 +182,7 @@ diff --git a/include/hakios-metal/compute.hpp b/include/hakios-metal/compute.hpp
      bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
      bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
 -    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
-+    bool hlsqCopies = a6xx::kHasLpac; // gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1 (false on A610)
++    bool hlsqCopies = false;    // gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1 (false on A610)
      bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
