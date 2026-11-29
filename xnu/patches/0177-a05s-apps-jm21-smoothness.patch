@@ -1,0 +1,768 @@
+A05s: Auto-install stock iOS apps + FiiO JM21 smoothness stack + GPU speed-bin max.
+
+1. Stock iOS apps installer (bsd/vfs/vfs_syscalls.c):
+   - On /a05s-platform (default ON, override a05s_install_apps=0/1), atomically moves all
+     Apple-signed stock apps from /private/var/staged_system_apps/*.app into /Applications/
+     before launchd starts, without touching USERDATA from a PC.
+   - When >= 1 app is moved, dynamically moves aside LaunchServices .csstore databases across
+     all /private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/, plus
+     MobileInstallation LastBuildInfo.plist and SpringBoard IconState plists to .bak (never
+     overwriting existing .bak; sweetlsrestore=1 restores dynamically). Subsequent boots see
+     0 staged apps and are a <1 ms no-op.
+2. QuartzCore VSync & xpcproxy fixes (bsd/kern/kern_exec.c):
+   - Injects CA_FORCE_TIMER=1 into backboardd (ca_vbl=1 default) so iPhone X QuartzCore locks
+     to IOMobileFramebuffer's hardware-phased VSync notifications.
+   - Ports JM21's xpcproxy pidversion fix (xpcproxy_idversion=0 default) so RunningBoard
+     audit tokens stay valid across xpcproxy exec (fixes Safari WebContent assertions).
+3. Clutch scheduler latency profile (osfmk/kern/sched_clutch.c):
+   - Ports JM21's jm21_quantum_us (500..10000 us) timeslice cap for responsive UI scheduling.
+4. Urgent zero-leeway phased 90 Hz VSync (iokit/Kernel/arm/SweetFramebuffer.cpp):
+   - Replaces IOTimerEventSource with a THREAD_CALL_DELAY_SYS_CRITICAL zero-leeway callout
+     (a05s_vsync_urgent=1 default on A05s) phased a05s_ca_lead_us (default 3500 us) ahead of
+     INTF_1 scanout wrap.
+5. Low-latency active touch polling & Adreno 610 speed-bin max (sweet_touch.c, a05s_chipone_touch.h):
+   - Adds 250 us SYS_CRITICAL zero-leeway active touch polling (a05stouch_us=250; 1 ms idle).
+   - Reads SM6225 QFPROM GPU speed-bin fuse (0x01b46004 >> 21), adds spesgpu_mhz=0 auto-max
+     (1115 MHz on bin 235, 1260 MHz on bin 0) and opt-in 1260 MHz SUPER_TURBO (CX 464, MX 256).
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -84,6 +84,9 @@
+ #include <sys/kauth.h>
+ #include <sys/uio_internal.h>
+ #include <kern/kalloc.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <pexpert/device_tree.h>
++#endif
+ #include <sys/mman.h>
+ #include <sys/dirent.h>
+ #include <sys/attr.h>
+@@ -14601,14 +14604,15 @@
+ static void
+ sweet_move_aside(const char *path, int reset, int restore, const char *tag, const char *suffix)
+ {
+-	char bak[256];
++	char bak[384];
+ 	snprintf(bak, sizeof(bak), "%s%s", path, restore == 1 ? ".bak" : suffix);
+ 	vnode_t vp = NULLVP;
+ 	bool have_bak = vnode_lookup(bak, 0, &vp, vfs_context_kernel()) == 0;
+ 	if (vp != NULLVP) {
+ 		vnode_put(vp);
+ 	}
+-	const char *name = strrchr(path, '/') + 1;
++	const char *slash = strrchr(path, '/');
++	const char *name = slash != NULL ? slash + 1 : path;
+ 	int err;
+ 	if (restore == 1) {
+ 		err = have_bak ? renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(bak),
+@@ -14625,6 +14629,190 @@
+ 	}
+ }
+ 
++/*
++ * Enumerate directory entries in dirpath before modifying it, filtering by optional suffix.
++ * Uses VNOP_READDIR(flags=0) so every HFS+/APFS volume returns classic struct dirent records.
++ */
++static unsigned
++a05s_readdir_collect(const char *dirpath, const char *suffix, char *out, unsigned stride, unsigned max_entries)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t dvp = NULLVP;
++	if (vnode_open(dirpath, FREAD, 0, 0, &dvp, ctx) != 0) {
++		return 0;
++	}
++	if (dvp->v_type != VDIR) {
++		vnode_close(dvp, FREAD, ctx);
++		return 0;
++	}
++	const size_t bufsize = 4096;
++	char *buf = kalloc_data(bufsize, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(dvp, FREAD, ctx);
++		return 0;
++	}
++	size_t slen = suffix != NULL ? strlen(suffix) : 0;
++	off_t off = 0;
++	unsigned count = 0;
++	for (unsigned iter = 0; iter < 64 && count < max_entries; iter++) {
++		UIO_STACKBUF(uio_buf, 1);
++		uio_t auio = uio_createwithbuffer(1, off, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, CAST_USER_ADDR_T(buf), bufsize);
++		int eofflag = 0, numdirent = 0;
++		int err = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx);
++		user_ssize_t resid = uio_resid(auio);
++		size_t bytes = (resid >= 0 && (size_t)resid <= bufsize) ? bufsize - (size_t)resid : 0;
++		off = uio_offset(auio);
++		if (err != 0 || bytes == 0) {
++			break;
++		}
++		char *p = buf;
++		while (p + offsetof(struct dirent, d_name) <= buf + bytes && count < max_entries) {
++			struct dirent *dep = (struct dirent *)(void *)p;
++			if (dep->d_reclen == 0 || p + dep->d_reclen > buf + bytes) {
++				break;
++			}
++			size_t nlen = dep->d_namlen;
++			if (dep->d_ino != 0 && nlen > 0 && nlen < stride &&
++			    offsetof(struct dirent, d_name) + nlen <= dep->d_reclen) {
++				if (!(nlen == 1 && dep->d_name[0] == '.') &&
++				    !(nlen == 2 && dep->d_name[0] == '.' && dep->d_name[1] == '.') &&
++				    (slen == 0 || (nlen > slen && memcmp(dep->d_name + nlen - slen, suffix, slen) == 0))) {
++					char *dst_name = out + (size_t)count * stride;
++					memcpy(dst_name, dep->d_name, nlen);
++					dst_name[nlen] = '\0';
++					count++;
++				}
++			}
++			p += dep->d_reclen;
++		}
++		if (eofflag) {
++			break;
++		}
++	}
++	kfree_data(buf, bufsize);
++	vnode_close(dvp, FREAD, ctx);
++	return count;
++}
++
++static void
++a05s_move_csstores_in_dir(const char *cdir, int reset, int restore, const char *suffix)
++{
++	const unsigned max_files = 16;
++	const unsigned stride = 128;
++	const size_t alloc_sz = (size_t)max_files * stride;
++	char *files = kalloc_data(alloc_sz, Z_WAITOK);
++	if (files == NULL) {
++		return;
++	}
++	const char *want = restore == 1 ? ".csstore.bak" : ".csstore";
++	unsigned n = a05s_readdir_collect(cdir, want, files, stride, max_files);
++	for (unsigned i = 0; i < n; i++) {
++		char *fname = files + (size_t)i * stride;
++		char full[384];
++		if (restore == 1) {
++			size_t len = strlen(fname);
++			if (len > 4) {
++				fname[len - 4] = '\0';
++			}
++		}
++		snprintf(full, sizeof(full), "%s/%s", cdir, fname);
++		sweet_move_aside(full, reset, restore, "A05S LS", suffix);
++	}
++	kfree_data(files, alloc_sz);
++}
++
++/*
++ * Dynamically locate LaunchServices .csstore databases across all InternalDaemon container UUIDs
++ * (instead of Xiaomi spes's hardcoded UUID) plus MobileInstallation and SpringBoard icon caches.
++ */
++static void
++a05s_dynamic_ls_reset(int reset, int restore, const char *suffix)
++{
++	static const char *const base = "/private/var/mobile/Containers/Data/InternalDaemon";
++	const unsigned max_uuids = 64;
++	const unsigned stride = 128;
++	const size_t alloc_sz = (size_t)max_uuids * stride;
++	char *uuids = kalloc_data(alloc_sz, Z_WAITOK);
++	if (uuids != NULL) {
++		unsigned nu = a05s_readdir_collect(base, NULL, uuids, stride, max_uuids);
++		for (unsigned i = 0; i < nu; i++) {
++			char cdir[320];
++			snprintf(cdir, sizeof(cdir), "%s/%s/Library/Caches", base, uuids + (size_t)i * stride);
++			a05s_move_csstores_in_dir(cdir, reset, restore, suffix);
++		}
++		kfree_data(uuids, alloc_sz);
++	}
++	a05s_move_csstores_in_dir("/private/var/mobile/Library/Caches", reset, restore, suffix);
++
++	static const char *const aux[] = {
++		"/private/var/mobile/Library/MobileInstallation/LastBuildInfo.plist",
++		"/private/var/mobile/Library/Caches/com.apple.mobile.installation.plist",
++		"/private/var/mobile/Library/SpringBoard/IconState.plist",
++		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
++		"/private/var/mobile/Library/SpringBoard/IconSupportState.plist",
++	};
++	for (unsigned i = 0; i < sizeof(aux) / sizeof(aux[0]); i++) {
++		sweet_move_aside(aux[i], reset, restore, "A05S APP", suffix);
++	}
++}
++
++/*
++ * Apple's iOS 16 IPSW ships ~25-30 removable stock apps (Calculator, Notes, Weather, Calendar,
++ * Maps, Files, Reminders, Voice Memos, Music, Mail, Books, Stocks, Compass, etc.) as complete
++ * Apple-signed .app bundles inside /private/var/staged_system_apps/. Because first-boot
++ * DataMigration is skipped, installd never moved them. Atomically rename them into /Applications/
++ * once before launchd starts; returns true if any apps were moved (so LS/MI/SB caches refresh
++ * once automatically, with .bak backups kept for sweetlsrestore=1).
++ */
++static bool
++a05s_install_staged_apps(bool is_a05s)
++{
++	int mode = is_a05s ? 1 : 0;
++	(void)PE_parse_boot_argn("a05s_install_apps", &mode, sizeof(mode));
++	if (mode <= 0) {
++		return false;
++	}
++	const unsigned max_apps = 64;
++	const unsigned stride = 128;
++	const size_t alloc_sz = (size_t)max_apps * stride;
++	char *apps = kalloc_data(alloc_sz, Z_WAITOK);
++	if (apps == NULL) {
++		return false;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	unsigned found = a05s_readdir_collect("/private/var/staged_system_apps", ".app", apps, stride, max_apps);
++	unsigned moved = 0, skipped = 0, failed = 0;
++	for (unsigned i = 0; i < found; i++) {
++		const char *app = apps + (size_t)i * stride;
++		char src[256], dst[256];
++		snprintf(src, sizeof(src), "/private/var/staged_system_apps/%s", app);
++		snprintf(dst, sizeof(dst), "/Applications/%s", app);
++		vnode_t tvp = NULLVP;
++		if (vnode_lookup(dst, 0, &tvp, ctx) == 0) {
++			if (tvp != NULLVP) {
++				vnode_put(tvp);
++			}
++			skipped++;
++			continue;
++		}
++		int err = renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(src),
++		    AT_FDCWD, CAST_USER_ADDR_T(dst), UIO_SYSSPACE, 0);
++		if (err == 0) {
++			moved++;
++		} else {
++			failed++;
++			printf("A05S APPS: move %s -> /Applications failed (%d)\n", app, err);
++		}
++	}
++	kfree_data(apps, alloc_sz);
++	if (found > 0 || mode >= 2) {
++		printf("A05S APPS: staged=%u moved=%u skipped=%u failed=%u\n",
++		    found, moved, skipped, failed);
++	}
++	return moved > 0 || mode >= 2;
++}
++
+ void sweet_ls_reset(void);
+ void
+ sweet_ls_reset(void)
+@@ -14635,18 +14823,37 @@
+ 		"/private/var/mobile/Containers/Data/InternalDaemon/E440478E-94EE-4C07-A184-35F73711651B/"
+ 		"Library/Caches/SystemDataOnly-com.apple.LaunchServices-4035-v2.csstore",
+ 	};
++	DTEntry a05s_dt = NULL;
++	bool is_a05s = SecureDTLookupEntry(NULL, "/a05s-platform", &a05s_dt) == kSuccess;
+ 	int reset = 0, restore = 0;
+ 	(void)PE_parse_boot_argn("sweetlsreset", &reset, sizeof(reset));
+ 	(void)PE_parse_boot_argn("sweetlsrestore", &restore, sizeof(restore));
+-	for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]) && (reset >= 1 && reset <= 3 || restore == 1); i++) {
+-		/*
+-		 * sweetlsreset=2 moves the store to .bak2, leaving the first backup (.bak) alone: the
+-		 * rebuild of all17ls registered no PlugInKit extension (sandbox answers, fixed in 0147),
+-		 * so it has to be rebuilt once more. sweetlsreset=3 (.bak3): the all26 rebuild still had
+-		 * none (AMFI request 0x60, fixed in 0151).
+-		 */
+-		sweet_move_aside(stores[i], reset >= 2 ? 1 : reset, restore, "LS",
+-		    reset == 3 ? ".bak3" : reset == 2 ? ".bak2" : ".bak");
++
++	bool apps_moved = (restore != 1) ? a05s_install_staged_apps(is_a05s) : false;
++
++	if (restore == 1) {
++		if (is_a05s) {
++			a05s_dynamic_ls_reset(0, 1, ".bak");
++		} else {
++			for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]); i++) {
++				sweet_move_aside(stores[i], 0, 1, "LS", ".bak");
++			}
++		}
++	} else if (apps_moved || (reset >= 1 && reset <= 3)) {
++		const char *suffix = reset == 3 ? ".bak3" : reset == 2 ? ".bak2" : ".bak";
++		if (is_a05s || apps_moved) {
++			a05s_dynamic_ls_reset(1, 0, suffix);
++		} else {
++			for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]); i++) {
++				/*
++				 * sweetlsreset=2 moves the store to .bak2, leaving the first backup (.bak) alone: the
++				 * rebuild of all17ls registered no PlugInKit extension (sandbox answers, fixed in 0147),
++				 * so it has to be rebuilt once more. sweetlsreset=3 (.bak3): the all26 rebuild still had
++				 * none (AMFI request 0x60, fixed in 0151).
++				 */
++				sweet_move_aside(stores[i], 1, 0, "LS", suffix);
++			}
++		}
+ 	}
+ 	/*
+ 	 * MobileGestalt's cache (sweetmgreset=1 / sweetmgrestore=1). WebKit's GPU process still asks
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5568,6 +5568,11 @@
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static TUNABLE(uint32_t, sweet_ca_vbl, "ca_vbl", 1);
++static TUNABLE(uint32_t, sweet_xpcproxy_idversion, "xpcproxy_idversion", 0);
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -5740,6 +5745,28 @@
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+ 		imgp->ip_envc++;
+ 	}
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * ca_vbl=1 (default on SWEET): inject CA_FORCE_TIMER=1 into backboardd so iPhone X
++	 * QuartzCore drives its frame clock from IOMobileFramebuffer's hardware-phased VSync
++	 * notifications instead of its unphased internal timer (FiiO JM21 / HackiOS).
++	 */
++	if (sweet_ca_vbl && imgp->ip_ndp != NULL &&
++	    imgp->ip_ndp->ni_cnd.cn_namelen == 10 &&
++	    memcmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "backboardd", 10) == 0) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("CA_FORCE_TIMER=1"), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#endif
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+@@ -6618,7 +6645,18 @@
+ 	}
+ 
+ 	/* Update the process' identity version and set the security token */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * Keep xpcproxy's pidversion across exec so RunningBoard's cached audit token
++	 * stays valid (fixes SecTaskLoadEntitlements error 3 spam and Safari WebContent
++	 * assertions; FiiO JM21 / Redwood). Boot-arg xpcproxy_idversion=1 restores stock.
++	 */
++	if (sweet_xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0) {
++		proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++	}
++#else
+ 	proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++#endif
+ 	task_set_uniqueid(task);
+ 	set_security_token_task_internal(p, task);
+ 
+--- a/osfmk/kern/sched.h
++++ b/osfmk/kern/sched.h
+@@ -351,7 +351,7 @@
+ 
+ #if defined(CONFIG_SCHED_TIMESHARE_CORE)
+ extern uint32_t std_quantum, min_std_quantum;
+-extern uint32_t std_quantum_us;
++extern uint32_t std_quantum_us, bg_quantum_us;
+ #endif /* CONFIG_SCHED_TIMESHARE_CORE */
+ 
+ extern uint32_t thread_depress_time;
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -2878,6 +2878,27 @@
+ static void
+ sched_clutch_tunables_init(void)
+ {
++	/*
++	 * Opt-in latency profile (FiiO JM21): cap Clutch per-bucket and standard timeslices
++	 * via jm21_quantum_us=500..10000 while retaining stock QoS/EDF and RT policies.
++	 */
++	uint32_t jm21_quantum_us = 0;
++	if (PE_parse_boot_argn("jm21_quantum_us", &jm21_quantum_us, sizeof(jm21_quantum_us)) &&
++	    jm21_quantum_us >= 500 && jm21_quantum_us <= 10000) {
++		for (unsigned int bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++			if (sched_clutch_thread_quantum_us[bucket] > jm21_quantum_us) {
++				sched_clutch_thread_quantum_us[bucket] = jm21_quantum_us;
++			}
++		}
++		if (std_quantum_us > jm21_quantum_us) {
++			std_quantum_us = jm21_quantum_us;
++		}
++		if (bg_quantum_us > jm21_quantum_us) {
++			bg_quantum_us = jm21_quantum_us;
++		}
++		printf("JM21: Clutch thread quantum cap %u us, standard %u us, bg %u us\n",
++		    jm21_quantum_us, std_quantum_us, bg_quantum_us);
++	}
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_wcel_us, sched_clutch_root_bucket_wcel);
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_warp_us, sched_clutch_root_bucket_warp);
+ 	sched_clutch_us_to_abstime(sched_clutch_thread_quantum_us, sched_clutch_thread_quantum);
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -35,6 +35,7 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include <kern/thread_call.h>
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ /* RedwoodGPU.cpp and spes_gpu_backend.h, for the log a wait that came to nothing leaves. */
+@@ -132,9 +133,14 @@
+ 
+ 	IOWorkLoop         *fWorkLoop;
+ 	IOTimerEventSource *fVsync;
++	thread_call_t       fVsyncCall;
+ 	uint64_t            fVsyncCount;
+-
++	uint64_t            fCaLeadAbs;
++	bool                fVsyncUrgent;
++
++	static void vsyncCallout(thread_call_param_t p0, thread_call_param_t p1);
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	void handleVsync(IOTimerEventSource *sender);
+ 	void armVsync(IOTimerEventSource *sender);
+ 	void setupRate();
+ 	uint32_t measureRate(uint32_t vtotal);  /* mHz from the counters over 200 ms */
+@@ -398,10 +404,24 @@
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
+-	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+-	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+-		IOLog("SWEET FB: no vsync timer\n");
+-		return false;
++	uint32_t urgent = a05s_is_platform() ? 1u : 0u;
++	(void)PE_parse_boot_argn("a05s_vsync_urgent", &urgent, sizeof(urgent));
++	fVsyncUrgent = (urgent != 0);
++	uint32_t lead_us = a05s_is_platform() ? 3500u : 0u;
++	(void)PE_parse_boot_argn("a05s_ca_lead_us", &lead_us, sizeof(lead_us));
++	if (lead_us > 8000u) {
++		lead_us = 8000u;
++	}
++	nanoseconds_to_absolutetime((uint64_t)lead_us * 1000ull, &fCaLeadAbs);
++	if (fVsyncUrgent) {
++		fVsyncCall = thread_call_allocate(&AppleCLCD::vsyncCallout, this);
++	}
++	if (fVsyncCall == NULL) {
++		fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
++		if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++			IOLog("SWEET FB: no vsync timer\n");
++			return false;
++		}
+ 	}
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+@@ -413,6 +433,8 @@
+ 	}
+ 	thread_deallocate(presenterThread);
+ 	setupRate();
++	IOLog("SWEET FB: vsync mode=%s lead=%u us\n",
++	    fVsyncCall != NULL ? "urgent-thread-call" : "workloop-timer", lead_us);
+ 	fNextVsync = mach_absolute_time();
+ 	armVsync(fVsync);
+ 
+@@ -665,74 +687,85 @@
+ }
+ 
+ void
++AppleCLCD::vsyncCallout(thread_call_param_t p0, thread_call_param_t p1 __unused)
++{
++	((AppleCLCD *)p0)->handleVsync(NULL);
++}
++
++void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+-	AppleCLCD *fb = (AppleCLCD *)owner;
++	((AppleCLCD *)owner)->handleVsync(sender);
++}
++
++void
++AppleCLCD::handleVsync(IOTimerEventSource *sender)
++{
+ 	uint64_t now = mach_absolute_time();
+-	uint64_t count = ++fb->fVsyncCount;
++
++	IOLockLock(fLock);
++	uint64_t count = ++fVsyncCount;
+ 	/* iOS 16 IOMobileFramebuffer VSync ABI: (timestamp, present_time, vbl_count). */
+ 	uint64_t values[6] = {
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 	};
+-
+-	IOLockLock(fb->fLock);
+-	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++	for (unsigned int i = 0; i < fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+-		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
++		    (IOMobileFramebufferUserClient *)fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+-	if (fb->fPowerOff) {
+-		if (fb->fDirect && fb->fBlackPhys != 0) {
+-			if (fb->fScanPhys != fb->fBlackPhys) {
+-				fb->scanFrom(fb->fBlackPhys, fb->fRowBytes, NULL);    /* black at the next vsync */
++	if (fPowerOff) {
++		if (fDirect && fBlackPhys != 0) {
++			if (fScanPhys != fBlackPhys) {
++				scanFrom(fBlackPhys, fRowBytes, NULL);    /* black at the next vsync */
+ 			}
+-			fb->fPresentReady = fb->fDirty;
+-			IOLockWakeup(fb->fLock, &fb->fPresentReady, true);
+-			IOLockUnlock(fb->fLock);
+-			fb->armVsync(sender);
++			fPresentReady = fDirty;
++			IOLockWakeup(fLock, &fPresentReady, true);
++			IOLockUnlock(fLock);
++			armVsync(sender);
+ 			return;
+ 		}
+-		if (fb->fDirect && fb->fScanPhys != fb->fBootSrc) {
+-			fb->scanFrom(fb->fBootSrc, fb->fBootStride, NULL);    /* the fade draws in panel memory */
++		if (fDirect && fScanPhys != fBootSrc) {
++			scanFrom(fBootSrc, fBootStride, NULL);    /* the fade draws in panel memory */
+ 			/*
+ 			 * Panel memory holds an old processor-copied frame, not what was on screen:
+ 			 * one black frame instead of fading that (Topaz 0152). Black OLED pixels are dark.
+ 			 */
+-			fb->fFadeStep = 6;
++			fFadeStep = 6;
+ 		}
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+-		uint32_t step = fb->fFadeStep;
++		uint32_t step = fFadeStep;
+ 		if (step <= 6) {
+-			fb->fFadeStep = step + 1;
+-		}
+-		fb->fPresentReady = fb->fDirty;
+-		IOLockWakeup(fb->fLock, &fb->fPresentReady, true);
++			fFadeStep = step + 1;
++		}
++		fPresentReady = fDirty;
++		IOLockWakeup(fLock, &fPresentReady, true);
+ 		if (step <= 6) {
+-			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
++			for (uint32_t y = 0; y < fHeight; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++				for (uint32_t x = 0; x < fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
+ 		}
+-		IOLockUnlock(fb->fLock);
+-		fb->armVsync(sender);
++		IOLockUnlock(fLock);
++		armVsync(sender);
+ 		return;
+ 	}
+-	if (fb->fDirty && (count % fb->fFlushTicks) == 0) {
+-		fb->fPresentReady = true;
+-		IOLockWakeup(fb->fLock, &fb->fPresentReady, true);
+-	}
+-	IOLockUnlock(fb->fLock);
+-	fb->armVsync(sender);
++	if (fDirty && (count % fFlushTicks) == 0) {
++		fPresentReady = true;
++		IOLockWakeup(fLock, &fPresentReady, true);
++	}
++	IOLockUnlock(fLock);
++	armVsync(sender);
+ }
+ 
+ /*
+- * The next vsync at the panel's next frame start: from the interface's line counter when it
+- * runs (so iOS's frame clock is the panel's, not a timer that drifts past it), else one frame
+- * after the last deadline (absolute, so the handler's own time does not stretch the period).
++ * The next vsync phased to the panel's INTF_1 line counter (with optional lead before scanout
++ * wrap so CoreAnimation + Adreno finish before latch, as on FiiO JM21), armed via a
++ * SYS_CRITICAL zero-leeway thread_call when enabled so timer coalescing adds no jitter.
+  */
+ void
+ AppleCLCD::armVsync(IOTimerEventSource *sender)
+@@ -741,7 +774,12 @@
+ 	if (fIntf != NULL && fVtotal != 0 && fFrameAbs != 0) {
+ 		uint32_t line = fIntf[SWEET_INTF_LINE_COUNT / 4] & 0xffffu;
+ 		uint64_t left = line < fVtotal ? (uint64_t)(fVtotal - line) * fFrameAbs / fVtotal : fFrameAbs;
+-		if (left < fFrameAbs / 4) {
++		if (fCaLeadAbs != 0 && fCaLeadAbs < fFrameAbs) {
++			left = left > fCaLeadAbs ? left - fCaLeadAbs : left + fFrameAbs - fCaLeadAbs;
++			if (left < fFrameAbs / 8) {
++				left += fFrameAbs;
++			}
++		} else if (left < fFrameAbs / 4) {
+ 			left += fFrameAbs;              /* this frame starts too soon to be the next one */
+ 		}
+ 		next = now + left;
+@@ -752,7 +790,12 @@
+ 		}
+ 		next = fNextVsync;
+ 	}
+-	sender->wakeAtTime(next);
++	if (fVsyncCall != NULL) {
++		thread_call_enter_delayed_with_leeway(fVsyncCall, NULL, next, 0,
++		    THREAD_CALL_DELAY_SYS_CRITICAL);
++	} else if (sender != NULL) {
++		sender->wakeAtTime(next);
++	}
+ }
+ 
+ uint32_t
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -322,6 +322,16 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static void
++touch_wait_us(unsigned us)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
++	(void)assert_wait_deadline_with_leeway(&touch_sleep_chan, THREAD_UNINT,
++	    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static bool
+ touch_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
+ {
+@@ -1516,10 +1526,34 @@
+ 	 * Keep the diagnostic CXO default unless the UI image explicitly opts in.
+ 	 * No GPU PLL programming or high-rate voltage assumptions here.
+ 	 */
++	/* Read SM6225 QFPROM GPU speed-bin fuse (0x01b46004 >> 21), as Linux/JM21. */
++	uint32_t gpu_bin = 235u, bin_max_mhz = 1115u;
++	vm_offset_t fuse_va = ml_io_map(0x01b46000u, 0x1000u);
++	if (fuse_va != 0) {
++		gpu_bin = (touch_rd(fuse_va, 4u) >> 21) & 0xffu;
++		switch (gpu_bin) {
++		case 0u:   bin_max_mhz = 1260u; break;
++		case 235u: bin_max_mhz = 1115u; break;
++		case 216u: bin_max_mhz = 1025u; break;
++		case 157u: bin_max_mhz = 785u;  break;
++		case 127u: bin_max_mhz = 600u;  break;
++		default:   bin_max_mhz = 600u;  break;
++		}
++		printf("SPES GPU: SM6225 speed bin %u (stock max %u MHz)\n", gpu_bin, bin_max_mhz);
++	}
+ 	uint32_t gpu_mhz = 19, gfx_cfg = 0;
+ 	(void)PE_parse_boot_argn("spesgpu_mhz", &gpu_mhz, sizeof(gpu_mhz));
+-	if (gpu_mhz != 19 && gpu_mhz != 300 && gpu_mhz != 600 && gpu_mhz != 785 && gpu_mhz != 1025 && gpu_mhz != 1115) {
+-		printf("SPES GPU: unsupported spesgpu_mhz=%u (19, 300, 600, 785, 1025 or 1115); stopping\n", gpu_mhz);
++	if (gpu_mhz == 0) {
++		gpu_mhz = bin_max_mhz;
++	}
++	if (gpu_mhz == 1260 && gpu_bin != 0u && gpu_bin != 235u) {
++		printf("SPES GPU: 1260 MHz unsupported on speed bin %u; clamping to %u MHz\n",
++		    gpu_bin, bin_max_mhz);
++		gpu_mhz = bin_max_mhz;
++	}
++	if (gpu_mhz != 19 && gpu_mhz != 300 && gpu_mhz != 600 && gpu_mhz != 785 &&
++	    gpu_mhz != 1025 && gpu_mhz != 1115 && gpu_mhz != 1260) {
++		printf("SPES GPU: unsupported spesgpu_mhz=%u (0, 19, 300, 600, 785, 1025, 1115 or 1260); stopping\n", gpu_mhz);
+ 		return;
+ 	}
+ 	if (gpu_mhz == 300) {
+@@ -1539,17 +1573,18 @@
+ 		 * VDD_LOWER (1.8 GHz), which the probe's rwmx 64 already covers.
+ 		 */
+ 		/*
+-		 * 1025 (VDD_L2_HIGH) and 1114.8 MHz (HIGH_L1): live FDT rwcx = pm6125_s3_level (levels to 512);
+-		 * TURBO 384 and TURBO_NO_CPR 416 (qcom,rpm-smd-regulator.h). Their VCO (2.05 / 2.23 GHz) is past
+-		 * MX VDD_LOWER's 1.8 GHz, so rwmx (pm6125_s5_level) goes to SVS 128 (VDD_LOW, 2.4 GHz) too.
++		 * 1025 (VDD_L2_HIGH), 1114.8 MHz (HIGH_L1) and 1260 MHz (bin 0: 416; bin 235: SUPER_TURBO 464):
++		 * VCO above 1.8 GHz needs rwmx >= SVS 128 (2.4 GHz), and 1260 MHz (2.52 GHz VCO) needs MX NOM 256.
+ 		 */
+-		uint32_t corner = gpu_mhz == 600 ? 192u : gpu_mhz == 785 ? 256u : gpu_mhz == 1025 ? 384u : 416u;
++		uint32_t corner = gpu_mhz == 600 ? 192u : gpu_mhz == 785 ? 256u : gpu_mhz == 1025 ? 384u :
++		    (gpu_mhz == 1260 && gpu_bin != 0u) ? 464u : 416u;
++		uint32_t mx_lvl = gpu_mhz >= 1200 ? 256u : gpu_mhz > 900 ? 128u : 0u;
+ 		if (spes_rpm_kvp(0, 0x78637772u /* "rwcx" */, 0, 0x6c766c76u /* "vlvl" */, corner) != 0) {
+ 			printf("SPES GPU: CX corner %u not acked; stopping\n", corner);
+ 			return;
+ 		}
+-		if (gpu_mhz > 900 && spes_rpm_kvp(0, 0x786d7772u /* "rwmx" */, 0, 0x6c766c76u, 128u) != 0) {
+-			printf("SPES GPU: MX level 128 not acked; stopping\n");
++		if (mx_lvl != 0u && spes_rpm_kvp(0, 0x786d7772u /* "rwmx" */, 0, 0x6c766c76u, mx_lvl) != 0) {
++			printf("SPES GPU: MX level %u not acked; stopping\n", mx_lvl);
+ 			return;
+ 		}
+ 		uint32_t vco_khz = gpu_mhz == 1115 ? 2229600u : gpu_mhz * 2000u, l = vco_khz / 19200u,
+@@ -1601,7 +1636,7 @@
+ 		return;
+ 	}
+ 	printf("SPES GPU: GFX clock selected %s cfg=%#x (not a frequency measurement)\n",
+-	    gpu_mhz == 1115 ? "GPU PLL0, 1114.8 MHz" : gpu_mhz == 1025 ? "GPU PLL0, 1025 MHz" :
++	    gpu_mhz == 1260 ? "GPU PLL0, 1260 MHz" : gpu_mhz == 1115 ? "GPU PLL0, 1114.8 MHz" : gpu_mhz == 1025 ? "GPU PLL0, 1025 MHz" :
+ 	    gpu_mhz == 785 ? "GPU PLL0, 785 MHz" : gpu_mhz == 600 ? "GPU PLL0, 600 MHz" :
+ 	    gpu_mhz == 300 ? "GPLL0 / 2, nominal 300 MHz" : "CXO 19.2 MHz", gfx_cfg);
+ 
+--- a/bsd/dev/a05s_chipone_touch.h
++++ b/bsd/dev/a05s_chipone_touch.h
+@@ -784,10 +784,20 @@
+ 	printf("A05S TOUCH: polling ready (tap screen to test)\n");
+ 
+ 	st.stage = "a05s polling";
++	uint32_t poll_us = 250u;
++	(void)PE_parse_boot_argn("a05stouch_us", &poll_us, sizeof(poll_us));
++	if (poll_us == 0u) {
++		poll_us = 1000u;
++	} else if (poll_us < 100u) {
++		poll_us = 100u;
++	} else if (poll_us > 2000u) {
++		poll_us = 2000u;
++	}
+ 	uint8_t info[CTS_TOUCH_INFO_SIZE];
+-	unsigned errors = 0, polls = 0, idle_ms = 0;
++	unsigned errors = 0, idle_us = 0, hot_us = 0, log_us = 0;
+ 	while (!st.dead) {
+-		if (st.diag == 3 && ++polls % 5000u == 0) {
++		if (st.diag == 3 && log_us >= 5000000u) {
++			log_us = 0;
+ 			printf("A05S TOUCH: frames=%u errors=%u down=%u up=%u last=%d,%d active=%#x irq80=%u\n",
+ 			    st.s_frames, st.s_errs, st.s_down, st.s_up, st.s_lastx, st.s_lasty,
+ 			    st.active, touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
+@@ -795,14 +805,15 @@
+ 		bool int_low = !(touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
+ 		bool do_poll = false;
+ 		if (int_low) {
+-			idle_ms = 0;
++			idle_us = 0;
++			hot_us = 50000u;
+ 			err = a05s_tcs_read_1cs(CTS_CMD_COORDS, info, CTS_TOUCH_FRAME_SIZE);
+ 			if (err) {
+ 				err = a05s_tcs_read(CTS_CMD_STATUS, info, CTS_TOUCH_INFO_SIZE);
+ 			}
+ 			do_poll = true;
+-		} else if (st.active && ++idle_ms >= 200u) {
+-			idle_ms = 0;
++		} else if (st.active && idle_us >= 200000u) {
++			idle_us = 0;
+ 			err = a05s_tcs_read(CTS_CMD_STATUS, info, CTS_TOUCH_INFO_SIZE);
+ 			do_poll = true;
+ 		}
+@@ -823,7 +834,20 @@
+ 				errors = 0;
+ 			}
+ 		}
+-		touch_wait(1);
++		if (poll_us < 1000u && (int_low || st.active || hot_us > 0u)) {
++			touch_wait_us(poll_us);
++			if (st.active) {
++				idle_us += poll_us;
++			}
++			hot_us = hot_us > poll_us ? hot_us - poll_us : 0u;
++			log_us += poll_us;
++		} else {
++			touch_wait(1);
++			if (st.active) {
++				idle_us += 1000u;
++			}
++			log_us += 1000u;
++		}
+ 	}
+ 	touch_report(0, st.x, st.y);
+ }

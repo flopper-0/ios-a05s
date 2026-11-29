@@ -1,0 +1,424 @@
+A05s: 4 KiB hardware page tables (16 KiB logical VM/userland) + full 8-core big/little SMP.
+
+Samsung Galaxy A05s (SM6225) Gold Cortex-A73 cores (0x100..0x103) support both 4 KiB and
+16 KiB translation granules (TGran16=1), while Silver Cortex-A53 cores (0x000..0x003) only
+support 4 KiB (TGran16=0). Switching SWEET's hardware page tables to 4 KiB while letting
+XNU automatically keep 16 KiB logical VM and userland pages (PAGE_SHIFT_CONST=14 for
+memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 userland:
+
+1. pexpert/pexpert/arm64/SWEET.h:
+   - Drop __ARM_16K_PG__ so ARM_PGSHIFT=12, TCR_TG0/TG1=4KB, T0SZ/T1SZ=25 (39-bit VA).
+2. makedefs/MakeInc.def & osfmk/mach/arm/vm_param.h:
+   - Disable ARM_LARGE_MEMORY for SWEET (links at 39-bit TTBR1 0xfffffff007004000) and
+     use iOS's 63 GiB MACH_VM_MAX_ADDRESS_RAW (0x0000000FC0000000) so user VAs fit 39-bit
+     TTBR0 and pass pmap.c's 4K commpage nesting static_assert.
+3. osfmk/arm/pmap/pmap.h:
+   - Bump BOOTSTRAP_TABLE_SIZE from 8 to 20 pages for >2 GiB RAM across 1 GiB L1 slots.
+4. osfmk/arm64/start.s, arm_vm_init.c, sweet_early.c:
+   - Guard 16K-only start.s V=P early FB block hack; move SWEET_EARLY_FB_VA to
+     LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE mapping 6 x 2 MiB blocks (12 MiB) inside the
+     reserved 32 MiB low-globals region; enable sweet_early output once TTBR1 VA is live.
+5. osfmk/arm64/machine_routines.c, osfmk/kern/sched.h, sched_clutch.c, sched_prim.c:
+   - Port FiiO JM21's big/little heterogeneous SMP scheduler: ADT CPUs marked small-core=1
+     (Silver A53) are paired 1-to-1 with Gold A73 cores as independent non-blocking slow
+     secondaries (sched_slow_secondaries, boot-arg small_cores=2 default). Idle Gold cores
+     pull highest-priority threads off Silver cores, while Silver cores are never idled when
+     Gold runs real-time threads.
+
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -34,8 +34,9 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM_ENABLE_SWAP__       1
+ #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+-/* topaz: Cortex-A53/A73 have no PAN (ARMv8.1); MSR PAN is undefined there */
+-#define __ARM_16K_PG__            1
++/* topaz/a05s: Cortex-A53/A73 have no PAN (ARMv8.1) and Silver A53 has TGran16=0:
++ * use 4 KiB hardware page tables (ARM_PGSHIFT=12) while XNU keeps 16 KiB logical
++ * VM/userland pages (PAGE_SHIFT_CONST=14, PAGE_RATIO=4) so all 8 cores run SMP. */
+ 
+ #define HAS_GIC_V3                1
+ 
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -332,11 +332,14 @@
+ ARM64_PLKSEG_ADDR  =0xfffffff004004000
+ ARM64_LINK_ADDR    =0xfffffff007004000
+ 
+-# Use ARM_LARGE_MEMORY config for all MacOSX targets.
++# Use ARM_LARGE_MEMORY config for all MacOSX targets (except 4K-granule SWEET,
++# whose T1SZ_BOOT=25 uses the 39-bit TTBR1 layout at 0xfffffff007004000).
+ ifneq ($(filter $(PLATFORM),MacOSX),)
++ifneq ($(CURRENT_MACHINE_CONFIG),SWEET)
+ LARGE_MEMORY_DEFINE=-DARM_LARGE_MEMORY=1
+ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+ ARM64_LINK_ADDR    =0xfffffe0007004000
++endif
+ endif
+ 
+ 
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -133,7 +133,7 @@
+ 
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+-#if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++#if (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)) && !defined(ARM64_BOARD_CONFIG_SWEET)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #else
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -112,7 +112,8 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++/* 4K pages need one L2 page per GiB in both V=P and KVA bootstrap maps (20 covers <= 8 GiB). */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -678,13 +678,11 @@
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+-#if defined(SWEET)
++#if defined(SWEET) && defined(__ARM_16K_PG__)
+ 	/*
+ 	 * Splash framebuffer: one 32MB Normal-NC block in the EXISTING V=P
+-	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
+-	 * create_bootstrap_mapping would replace the RAM L2 table.
+-	 * SWEET uses 16K pages and all bring-up RAM is below 4GB, so the first
+-	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
++	 * L2 table (16K granule only; on 4K pages L1 covers 1 GiB so RAM and
++	 * 0x5c000000 live in different L1 entries; early FB activates in arm_vm_init).
+ 	 */
+ 	MOV64	x10, 0x5c000000
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1827,26 +1827,32 @@
+ 
+ #if defined(SWEET)
+ /*
+- * The reserved low-globals/kernel region is excluded from VM allocation.
+- * Use the otherwise empty 32MB block above low globals and below gVirtBase
+- * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown.
+- */
+-#define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++ * The reserved low-globals/kernel region (LOW_GLOBAL_BASE_ADDRESS..+32 MiB when
++ * TEST_PAGE_SIZE_4K == false) is excluded from VM allocation and shares its L1
++ * table with gVirtBase. Map 12 MiB (6 x 2 MiB on 4K pages; 1 x 32 MiB on 16K)
++ * directly above low globals for a Normal-NC early framebuffer alias.
++ */
++#define SWEET_EARLY_FB_VA (LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE)
+ 
+ static void
+ sweet_early_map_final(void)
+ {
+ 	const vm_map_address_t va = SWEET_EARLY_FB_VA;
+-	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	const uint64_t fb_bytes = 12ULL * 1024ULL * 1024ULL;
++	const uint64_t nblocks = (fb_bytes + ARM_TT_L2_SIZE - 1ULL) / ARM_TT_L2_SIZE;
++	assert(va + nblocks * ARM_TT_L2_SIZE <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+-	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+-	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = 0x5c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+-	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+-	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	uint64_t idx = (va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT;
++	for (uint64_t i = 0; i < nblocks; i++) {
++		tt_entry_t *slot = &l2[idx + i];
++		assert(*slot == ARM_TTE_EMPTY);
++		*slot = (0x5c000000ULL + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	}
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -26,7 +26,13 @@
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+-static unsigned int early_started, early_disabled, early_panicking;
++static unsigned int early_started, early_panicking;
++#if defined(__ARM_16K_PG__)
++static unsigned int early_disabled;
++#else
++/* 4K bootstrap TTBR0 does not map 0x5c000000; enabled once sweet_early_relocate() installs TTBR1 VA. */
++static unsigned int early_disabled = 1;
++#endif
+ 
+ static void
+ sweet_early_clear_row(void)
+@@ -130,6 +136,7 @@
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	early_disabled = 0;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+--- a/osfmk/kern/sched.h
++++ b/osfmk/kern/sched.h
+@@ -464,4 +464,10 @@
+ 
+ extern bool system_is_SMT;
+ 
++/*
++ * Slow cores (e.g. SM6225 Cortex-A53 Silver) paired 1-to-1 with fast Gold cores
++ * as non-blocking SMT secondaries (ml_pair_slow_processors() in machine_routines.c).
++ */
++extern bool sched_slow_secondaries;
++
+ #endif  /* _KERN_SCHED_H_ */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -940,6 +940,74 @@
+ #endif
+ }
+ 
++#if defined(SWEET)
++/*
++ * Heterogeneous big/little SMP (FiiO JM21 / SM6225): slower cores marked "small-core" in
++ * the ADT (Silver Cortex-A53) are paired 1-to-1 with faster Gold Cortex-A73 cores as
++ * non-blocking SMT secondaries (sched_slow_secondaries). Boot-arg small_cores=0 treats all
++ * cores as equal; 1 = strict SMT pairing; 2 (default) = independent slow secondaries.
++ */
++static uint32_t small_cores_apart = 2;
++static int ml_slow_core_partner[MAX_CPUS];
++
++static void
++ml_choose_slow_core_partners(void)
++{
++	bool taken[MAX_CPUS] = { false };
++
++	for (int i = 0; i < MAX_CPUS; i++) {
++		ml_slow_core_partner[i] = -1;
++	}
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = -1;
++
++		if (topology_info.cpus[i].l2_access_penalty == 0) {
++			continue;
++		}
++		/* Pick the highest-numbered free fast core first; keep the boot core for last. */
++		for (int j = (int)topology_info.num_cpus - 1; j >= 0; j--) {
++			if (topology_info.cpus[j].l2_access_penalty != 0 || taken[j]) {
++				continue;
++			}
++			if (&topology_info.cpus[j] == topology_info.boot_cpu) {
++				if (partner < 0) {
++					partner = j;
++				}
++				continue;
++			}
++			partner = j;
++			break;
++		}
++		if (partner >= 0) {
++			taken[partner] = true;
++			ml_slow_core_partner[i] = partner;
++		}
++	}
++}
++
++static void
++ml_pair_slow_processors(int cpu_id)
++{
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = ml_slow_core_partner[i];
++		processor_t slow, fast;
++
++		if (partner < 0 || (i != cpu_id && partner != cpu_id)) {
++			continue;
++		}
++		slow = processor_array[i];
++		fast = processor_array[partner];
++		if (slow == PROCESSOR_NULL || fast == PROCESSOR_NULL || slow->processor_primary == fast) {
++			continue;
++		}
++		sched_slow_secondaries = small_cores_apart >= 2;
++		processor_set_primary(slow, fast);
++		printf("SWEET SMP: cpu %d (phys 0x%x) slow core paired after cpu %d (phys 0x%x)\n",
++		    i, topology_info.cpus[i].phys_id, partner, topology_info.cpus[partner].phys_id);
++	}
++}
++#endif /* SWEET */
++
+ void
+ ml_parse_cpu_topology(void)
+ {
+@@ -953,6 +1021,9 @@
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++#if defined(SWEET)
++	(void)PE_parse_boot_argn("small_cores", &small_cores_apart, sizeof(small_cores_apart));
++#endif
+ 
+ #if defined(SWEET)
+ 	/* Opt in to SMP: cpus=N (N <= SWEET_SMP_MAX_CPUS; cores 6-7 are the A76s). */
+@@ -1023,6 +1094,11 @@
+ 		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+ 
+ 		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
++#if defined(SWEET)
++		if (cpu->l2_access_penalty == 0 && ml_readprop(child, "small-core", 0) != 0 && small_cores_apart) {
++			cpu->l2_access_penalty = 1;
++		}
++#endif
+ 		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+ 		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+ 		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+@@ -1131,6 +1207,9 @@
+ 	cluster_offsets[0] = 0;
+ #endif
+ 	assert(topology_info.boot_cpu != NULL);
++#if defined(SWEET)
++	ml_choose_slow_core_partners();
++#endif
+ 	ml_read_chip_revision(&topology_info.chip_revision);
+ 
+ 	/*
+@@ -1451,7 +1530,7 @@
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
+ 	if (!is_boot_cpu) {
+ 		processor_init(processor, this_cpu_datap->cpu_number, pset);
+-
++#if !defined(SWEET)
+ 		if (this_cpu_datap->cpu_l2_access_penalty) {
+ 			/*
+ 			 * Cores that have a non-zero L2 access penalty compared
+@@ -1461,7 +1540,11 @@
+ 			 */
+ 			processor_set_primary(processor, master_processor);
+ 		}
+-	}
++#endif
++	}
++#if defined(SWEET)
++	ml_pair_slow_processors(this_cpu_datap->cpu_number);
++#endif
+ 
+ 	*processor_out = processor;
+ 	*ipi_handler_out = cpu_signal_handler;
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3225,7 +3225,7 @@
+ static bool
+ sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread)
+ {
+-	if (processor->processor_primary != processor) {
++	if (processor->processor_primary != processor && !sched_slow_secondaries) {
+ 		/*
+ 		 * This is a secondary SMT processor.  If the primary is running
+ 		 * a realtime thread, only allow realtime threads on the secondary.
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2042,6 +2042,7 @@
+ #endif
+ 
+ int sched_allow_rt_smt = 1;
++bool sched_slow_secondaries = false;
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_allow_rt_steal = 1;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+@@ -2097,6 +2098,7 @@
+ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ {
+ 	processor_t ast_processor = NULL;
++	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	if (__improbable(sched_smt_balance == 0)) {
+@@ -2105,7 +2107,37 @@
+ #endif
+ 
+ 	assert(cprocessor == current_processor());
+-	if (cprocessor->is_SMT == FALSE) {
++	if (cprocessor->is_SMT == FALSE && !sched_slow_secondaries) {
++		goto smt_balance_exit;
++	}
++
++	if (sched_slow_secondaries) {
++		/*
++		 * A faster Gold core is going idle: pull the highest-priority non-RT thread
++		 * running on any Silver secondary onto this idle primary core.
++		 */
++		integer_t highest = -1;
++
++		if (cprocessor->processor_primary != cprocessor) {
++			goto smt_balance_exit;
++		}
++		uint64_t running_secondaries = (cpset->cpu_state_map[PROCESSOR_RUNNING] & ~cpset->primary_map &
++		    ~cpset->pending_AST_URGENT_cpu_mask);
++		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
++			processor_t sprocessor = processor_array[cpuid];
++
++			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
++			    sprocessor->current_pri > MINPRI) {
++				highest = sprocessor->current_pri;
++				ast_processor = sprocessor;
++			}
++		}
++		if (ast_processor != PROCESSOR_NULL) {
++			ipi_type = sched_ipi_action(ast_processor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
++			if (ipi_type == SCHED_IPI_NONE) {
++				ast_processor = PROCESSOR_NULL;
++			}
++		}
+ 		goto smt_balance_exit;
+ 	}
+ 
+@@ -2119,8 +2151,6 @@
+ 	}
+ 
+ 	processor_t sprocessor;
+-
+-	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
+ 	    ~cpset->primary_map);
+ 	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
+@@ -2581,6 +2611,10 @@
+ 		bool is_yielding         = (*reason & AST_YIELD) == AST_YIELD;
+ 
+ 		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
++		if (needs_smt_rebalance && sched_slow_secondaries) {
++			/* Slow core of its own: migrate off only when a faster primary core is idle. */
++			needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++		}
+ 
+ 		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
+ 
+@@ -2705,7 +2739,7 @@
+ 
+ 				clear_pending_AST_bits(pset, processor, 3);
+ 
+-				if (processor->processor_secondary != NULL) {
++				if (processor->processor_secondary != NULL && !sched_slow_secondaries) {
+ 					processor_t sprocessor = processor->processor_secondary;
+ 					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
+ 						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
+@@ -2774,7 +2808,8 @@
+ 				goto restart;
+ 			}
+ 
+-			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES)) {
++			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES) &&
++			    !sched_slow_secondaries) {
+ 				/* secondary can only run realtime thread */
+ 				if (idle_reason == 0) {
+ 					idle_reason = 4;
