@@ -550,3 +550,26 @@ diff --git a/plugin/HakiosMetalCA.m b/plugin/HakiosMetalCA.m
  
  /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
   * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
+diff --git a/tools/probe.cpp b/tools/probe.cpp
+--- a/tools/probe.cpp
++++ b/tools/probe.cpp
+@@ -1483,7 +1483,9 @@
+                 const uint64_t words = t->buffer()->length() / 4;
+                 for (uint64_t i = 0; i < words; i++) w[i] = canary;
+                 const uint32_t groups[3] = {W / 8, H / 2, D - 1}, local82[3] = {8, 2, 1};
+-                auto cb = runTex(is3d ? kernels::tex_fill_3d_air : kernels::tex_fill_arr_air, groups, local82, Bindings{{}, {t.get()}});
++                Bindings tb;
++                tb.textures = {t.get()};
++                auto cb = runTex(is3d ? kernels::tex_fill_3d_air : kernels::tex_fill_arr_air, groups, local82, tb);
+                 uint32_t right = 0, covered = 0, leftCanary = 0, left = 0, gapCanary = 0, gap = 0;
+                 const uint64_t slice = t->sliceBytes(), row = t->bytesPerRow();
+                 for (uint32_t z = 0; z < D; z++) {
+@@ -4894,7 +4896,7 @@
+                             std::string swhy;
+                             std::string line = "full-screen sampling, 4 blended draws (us):";
+                             bool all = makeSampler(SamplerDesc{}, &smp, &swhy);
+-                            for (const auto [tw, th] : {std::pair<uint32_t, uint32_t>{4, 4}, {194, 237}, {1125, 2436}}) {
++                            for (const auto& [tw, th] : {std::pair<uint32_t, uint32_t>{4, 4}, {194, 237}, {1125, 2436}}) {
+                                 TextureDesc sd;
+                                 sd.format = PixelFormat::kBGRA8Unorm;
+                                 sd.width = tw;
