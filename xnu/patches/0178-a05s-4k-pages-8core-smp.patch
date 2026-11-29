@@ -15,10 +15,16 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
      ZONE_MAP_VA_SIZE + max_mem compressor pool so kmem_range_init fits 39-bit kernel VA.
 3. osfmk/arm/pmap/pmap.h:
    - Bump BOOTSTRAP_TABLE_SIZE from 8 to 20 pages for >2 GiB RAM across 1 GiB L1 slots.
-4. osfmk/arm64/start.s, arm_vm_init.c, sweet_early.c:
+4. osfmk/arm64/start.s, cpu.c, arm_init.c, pexpert/arm/pe_fiq.c, SweetCPU.cpp, arm_vm_init.c, sweet_early.c:
    - Guard 16K-only start.s V=P early FB block hack; move SWEET_EARLY_FB_VA to
      LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE mapping 6 x 2 MiB blocks (12 MiB) inside the
      reserved 32 MiB low-globals region; enable sweet_early output once TTBR1 VA is live.
+   - Disable unsafe set/way platform_cache_idle_enter() flush during SWEET SMP WFI (matching
+     FiiO JM21); clean all 5 kernel Mach-O segments + every registered cpu_data_t (including
+     BootCpuData) to PoC before cross-cluster PSCI CPU_ON; set VBAR_EL1 + SCTLR_EL1=0x30d00800
+     unconditionally before OSLAR_EL1 on secondary reset; wake GICR on ProcessorSleep|ChildrenAsleep
+     and clear stale pending/active/AP1R0 state in pe_init_fiq(); capture early secondary stages
+     and exceptions in 64-byte PoC-flushed sweet_sec_diag and print on timeout.
 5. osfmk/arm64/machine_routines.c, osfmk/kern/sched.h, sched_clutch.c, sched_prim.c:
    - Port FiiO JM21's big/little heterogeneous SMP scheduler: ADT CPUs marked small-core=1
      (Silver A53) are paired 1-to-1 with Gold A73 cores as independent non-blocking slow
@@ -40,6 +46,17 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
  
  #define HAS_GIC_V3                1
  
+@@ -68,7 +69,10 @@
+ #define GICR_WAKER                              0x14
+ #define GICR_IGROUPR0                           0x10080
+ #define GICR_ISENABLER0                         0x10100
++#define GICR_ICPENDR0                           0x10280
++#define GICR_ICACTIVER0                         0x10380
+ #define GICR_IPRIORITYR0                        0x10400
++#define GICR_IGRPMODR0                          0x10d00
+ 
+ #define GICR_TYPER_AFFINITY_VALUE_SHIFT         32
+ #define GICR_TYPER_LAST                         0x10
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -332,11 +332,14 @@
@@ -109,7 +126,219 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
  typedef uint64_t tt_entry_t; /* translation table entry type */
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -678,13 +678,11 @@
+@@ -126,6 +126,28 @@
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
++#if defined(SWEET)
++	/*
++	 * Install secondary early-exception vectors and known clean SCTLR_EL1
++	 * (RES1 bits, MMU/caches/alignment off) BEFORE OSLAR_EL1 or any loads,
++	 * matching FiiO JM21's SM6225 PSCI CPU_ON path.
++	 */
++	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	adrp	x0, EXT(LowSecondaryExceptionVectorBase)@page
++	add		x0, x0, EXT(LowSecondaryExceptionVectorBase)@pageoff
++	msr		VBAR_EL1, x0
++	isb
++	MOV64	x0, 0x30d00800
++	msr		SCTLR_EL1, x0
++	isb
++	msr		OSLAR_EL1, xzr
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mov		x10, #0x20
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++#else /* defined(SWEET) */
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+@@ -136,6 +158,7 @@
+ 	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	msr     VBAR_EL1, x0
+ #endif
++#endif /* defined(SWEET) */
+ 
+ 
+ 
+@@ -162,6 +185,15 @@
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++#if defined(SWEET)
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	str		x21, [x9, #56]
++	mov		x10, #0x30
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++#endif
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+ 	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
+@@ -193,6 +225,17 @@
+ 
+ 	blr		x0
+ Lskip_cpu_reset_handler:
++#if defined(SWEET)
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	str		x15, [x9, #8]
++	str		x0, [x9, #24]
++	str		x21, [x9, #56]
++	mov		x10, #0xDEAD
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++#endif
+ 	b		.									// Hang if the handler is NULL or returns
+ 
+ 	.align 3
+@@ -280,6 +323,84 @@
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
+ #if defined(SWEET)
++/* Early exception vector table for secondary CPUs before ExceptionVectorsBase.
++ * Captures {stage=0xE000|slot, MPIDR, ESR, ELR, FAR, LR, SP, x21} into sweet_sec_diag. */
++	.align 11, 0
++	.globl EXT(LowSecondaryExceptionVectorBase)
++LEXT(LowSecondaryExceptionVectorBase)
++	mov		x11, #0
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #1
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #2
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #3
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #4
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #5
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #6
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #7
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #8
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #9
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #10
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #11
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #12
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #13
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #14
++	b		Lsweet_sec_early_exc
++	.align	7
++	mov		x11, #15
++	b		Lsweet_sec_early_exc
++	.align	7
++Lsweet_sec_early_exc:
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mrs		x10, MPIDR_EL1
++	str		x10, [x9, #8]
++	mrs		x10, ESR_EL1
++	str		x10, [x9, #16]
++	mrs		x10, ELR_EL1
++	str		x10, [x9, #24]
++	mrs		x10, FAR_EL1
++	str		x10, [x9, #32]
++	str		lr, [x9, #40]
++	mov		x10, sp
++	str		x10, [x9, #48]
++	str		x21, [x9, #56]
++	mov		x10, #0xE000
++	orr		x10, x10, x11
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++1:
++	wfi
++	b		1b
++	.align 12, 0
++
+ /* PSCI CPU_ON entry (physical): x0=context_id, no stack, MMU/caches off.
+  * Keep this separate from __start (which requires x0=boot_args PA).
+  * Firmware may return at EL1 or EL2; check before accessing EL1 state.
+@@ -289,13 +410,25 @@
+ 	.globl EXT(sweet_secondary_entry)
+ LEXT(sweet_secondary_entry)
+ 	msr		DAIFSet, #0xf
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mrs		x10, MPIDR_EL1
++	str		x10, [x9, #8]
++	mrs		x10, CurrentEL
++	str		x10, [x9, #16]
++	mrs		x10, SCTLR_EL1
++	str		x10, [x9, #56]
++	mov		x10, #0x10
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
+ 	mrs		x1, CurrentEL
+ 	cmp		x1, #0x4
+ 	b.eq	Lsweet_secondary_el1
+ 	cmp		x1, #0x8
+ 	b.ne	Lsweet_secondary_bad_el
+-	adrp	x1, EXT(LowExceptionVectorBase)@page
+-	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	adrp	x1, EXT(LowSecondaryExceptionVectorBase)@page
++	add		x1, x1, EXT(LowSecondaryExceptionVectorBase)@pageoff
+ 	msr		VBAR_EL2, x1
+ 	/* No stage 2, AArch64 EL1, no EL2 interrupt or FP/debug traps. */
+ 	mov		x1, #(1 << 31)
+@@ -322,6 +455,12 @@
+ 	msr		SPSR_EL2, x1
+ 	eret
+ Lsweet_secondary_bad_el:
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mov		x10, #0xBAD0
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
+ 	b		.
+ Lsweet_secondary_el1:
+ 	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
+@@ -345,6 +484,14 @@
+ 
+ 	.align 2
+ start_cpu:
++#if defined(SWEET)
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mov		x10, #0x40
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++#endif
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	// This is done right away in reset vector for pre-KTRR devices
+ 	// Set low reset vector now that we are in the KTRR-free zone
+@@ -678,13 +825,11 @@
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
@@ -126,6 +355,310 @@ memSize > 1 GiB, PAGE_RATIO=4) enables all 8 cores with zero changes to iOS 16 u
  	 */
  	MOV64	x10, 0x5c000000
  	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+@@ -836,6 +981,16 @@
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++#if defined(SWEET)
++	cbz		x21, 1f
++	adrp	x9, EXT(sweet_sec_diag)@page
++	add		x9, x9, EXT(sweet_sec_diag)@pageoff
++	mov		x10, #0x50
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++1:
++#endif
+ 
+ #if !VMAPPLE && !defined(SWEET)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -79,6 +79,9 @@
+ 
+ 
+ #include <libkern/section_keywords.h>
++#if defined(SWEET)
++#include <libkern/kernel_mach_header.h>
++#endif
+ 
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
+@@ -568,7 +571,8 @@
+ #endif /* MONOTONIC */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(SWEET)
++		/* SWEET SMP keeps coherent caches across WFI; set/way FlushPoC_Dcache is unsafe on SMP. */
+ 		platform_cache_idle_enter();
+ #endif
+ 
+@@ -888,6 +892,67 @@
+ }
+ #endif
+ 
++#if defined(SWEET)
++struct sweet_sec_diag_t {
++	uint64_t stage;
++	uint64_t mpidr;
++	uint64_t esr;
++	uint64_t elr;
++	uint64_t far;
++	uint64_t lr;
++	uint64_t sp;
++	uint64_t aux;
++};
++extern struct sweet_sec_diag_t sweet_sec_diag;
++struct sweet_sec_diag_t sweet_sec_diag __attribute__((aligned(64)));
++_Static_assert(sizeof(struct sweet_sec_diag_t) == 64, "sweet_sec_diag one cache line");
++
++void sweet_sec_diag_reset(void);
++void sweet_sec_diag_mark(uint64_t stage);
++void sweet_sec_diag_read(uint64_t out[8]);
++
++void
++sweet_sec_diag_reset(void)
++{
++	bzero(&sweet_sec_diag, sizeof(sweet_sec_diag));
++	FlushPoC_DcacheRegion((vm_offset_t)&sweet_sec_diag, sizeof(sweet_sec_diag));
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++sweet_sec_diag_mark(uint64_t stage)
++{
++	sweet_sec_diag.stage = stage;
++	CleanPoC_DcacheRegion_Force((vm_offset_t)&sweet_sec_diag, sizeof(sweet_sec_diag));
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++sweet_sec_diag_read(uint64_t out[8])
++{
++	FlushPoC_DcacheRegion((vm_offset_t)&sweet_sec_diag, sizeof(sweet_sec_diag));
++	__builtin_arm_dsb(DSB_SY);
++	out[0] = sweet_sec_diag.stage;
++	out[1] = sweet_sec_diag.mpidr;
++	out[2] = sweet_sec_diag.esr;
++	out[3] = sweet_sec_diag.elr;
++	out[4] = sweet_sec_diag.far;
++	out[5] = sweet_sec_diag.lr;
++	out[6] = sweet_sec_diag.sp;
++	out[7] = sweet_sec_diag.aux;
++}
++
++static void
++sweet_clean_segment(const char *name)
++{
++	unsigned long size = 0;
++	vm_offset_t start = (vm_offset_t)getsegdatafromheader(&_mh_execute_header, name, &size);
++	if (start != 0 && size != 0) {
++		CleanPoC_DcacheRegion_Force(start, (size_t)size);
++	}
++}
++#endif /* SWEET */
++
+ kern_return_t
+ cpu_start(int cpu)
+ {
+@@ -923,11 +988,22 @@
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
+ #if defined(SWEET)
+-		/* The reset stub loads these through physical addresses with caches off.
+-		 * Use VA range cleans to PoC, including on coherent-I/O builds. */
++		/* Cross-cluster PoC clean before PSCI CPU_ON (Silver A53 starts with MMU/caches off
++		 * in a separate L2 cluster). Clean all kernel segments and every cpu_data_t (including
++		 * BootCpuData so Silver 0x000 never matches a stale zero BootCpuData.cpu_phys_id). */
+ 		extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++		sweet_clean_segment("__TEXT");
++		sweet_clean_segment("__DATA_CONST");
++		sweet_clean_segment("__TEXT_EXEC");
++		sweet_clean_segment("__DATA");
++		sweet_clean_segment("__BOOTDATA");
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
+-		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++		for (int other = 0; other < MAX_CPUS; other++) {
++			cpu_data_t *ocdp = CpuDataEntries[other].cpu_data_vaddr;
++			if (ocdp != NULL) {
++				CleanPoC_DcacheRegion_Force((vm_offset_t)ocdp, sizeof(cpu_data_t));
++			}
++		}
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -672,6 +672,10 @@
+  *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
+  */
+ 
++#if defined(SWEET)
++extern void sweet_sec_diag_mark(uint64_t stage);
++#endif
++
+ void
+ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr)
+@@ -689,6 +693,9 @@
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(SWEET)
++	sweet_sec_diag_mark(0x60);
++#endif
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs();
+@@ -727,6 +734,9 @@
+ 	cpu_machine_idle_init(FALSE);
+ 
+ 	cpu_init();
++#if defined(SWEET)
++	sweet_sec_diag_mark(0x70);
++#endif
+ 
+ #ifdef  APPLETYPHOON
+ 	if ((cpus_defeatures & (0xF << 4 * cpu_data_ptr->cpu_number)) != 0) {
+@@ -756,6 +766,9 @@
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++#if defined(SWEET)
++	sweet_sec_diag_mark(0x80);
++#endif
+ 
+ 	fiq_context_init(TRUE);
+ 	cpu_data_ptr->rtcPop = EndOfAllTime;
+@@ -797,6 +810,9 @@
+ #endif
+ 
+ 
++#if defined(SWEET)
++	sweet_sec_diag_mark(0x90);
++#endif
+ 	slave_main(NULL);
+ }
+ 
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -143,12 +143,18 @@
+ 		gicr_size = gicr_size_prop;
+ 	}
+ 
++	// Enable system register access before touching redistributor/CPU interface
++	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
++	icc_sre |= ICC_SRE_SRE;
++	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
++	__builtin_arm_isb(ISB_SY);
++
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
+ 
+-	// Mark this PE to be awake
++	// Mark this PE to be awake (clear ProcessorSleep even if ChildrenAsleep is already 0)
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+-	if (gicr_waker & GICR_WAKER_CHILDRENASLEEP) {
++	if (gicr_waker & (GICR_WAKER_PROCESSORSLEEP | GICR_WAKER_CHILDRENASLEEP)) {
+ 		gicr_waker &= ~GICR_WAKER_PROCESSORSLEEP;
+ 
+ 		gicr_write32(GICR_WAKER, gicr_waker);
+@@ -168,14 +174,18 @@
+ 	/*
+ 	 * Real hardware with two security states: Group 0 is TrustZone's and
+ 	 * non-secure writes to it are ignored. Everything we own is Group 1 NS
+-	 * and arrives as an IRQ (see sleh_irq). GICR_IGROUPR0 reads as zero
+-	 * from the non-secure side even after this write; delivery still works.
++	 * and arrives as an IRQ (see sleh_irq). Clear stale active/pending PPI/SGI
++	 * state (especially on Silver CPU 0x000 which ran ABL/shim) before enabling.
+ 	 */
++	uint32_t sweet_mine = (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI);
++	gicr_write32(GICR_ICACTIVER0, sweet_mine);
++	gicr_write32(GICR_ICPENDR0, sweet_mine);
+ 	gicr_write32(GICR_IGROUPR0, 0xFFFFFFFF);
++	gicr_write32(GICR_IGRPMODR0, gicr_read32(GICR_IGRPMODR0) & ~sweet_mine);
+ 	for (unsigned int i = 0; i < 32; i += 4) {
+ 		gicr_write32(GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
+ 	}
+-	gicr_write32(GICR_ISENABLER0, (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI));
++	gicr_write32(GICR_ISENABLER0, sweet_mine);
+ #else
+ 	// Configure timers and legacy FIQ to be group 0
+ 	gicr_write32(GICR_IGROUPR0, 0x81FFFFFF);
+@@ -184,13 +194,8 @@
+ 	gicr_write32(GICR_ISENABLER0, (1 << 27));
+ #endif /* SWEET */
+ 
+-	// Enable system register access
+-	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
+-	icc_sre |= ICC_SRE_SRE;
+-	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
+-	__builtin_arm_isb(ISB_SY);
+-
+-#if defined(SWEET)
++#if defined(SWEET)
++	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+ 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+ #else
+ 	// Set priority masks and binary point for group 0
+@@ -205,11 +210,13 @@
+ 
+ #if defined(SWEET)
+ 	// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1
++	uint32_t gicd_want = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
+ 	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
+-	gicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
+-	gicd_write32(GICD_CTLR, gicd_ctlr);
+-	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
+-		;
++	if ((gicd_ctlr & gicd_want) != gicd_want) {
++		gicd_write32(GICD_CTLR, gicd_ctlr | gicd_want);
++		while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
++			;
++		}
+ 	}
+ 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -20,6 +20,8 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" void sweet_sec_diag_reset(void);
++extern "C" void sweet_sec_diag_read(uint64_t out[8]);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -163,9 +165,16 @@
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+-				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
+-				    i, topology->cpus[i].phys_id);
+-				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++				uint64_t d[8] = {};
++				sweet_sec_diag_read(d);
++				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s (init=%u sig=%u)\n",
++				    i, topology->cpus[i].phys_id,
++				    __atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE),
++				    (unsigned)sweet_cpu_signal_is_enabled(i));
++				IOLog("SWEET CPU: diag stage=0x%llx mpidr=0x%llx esr=0x%llx elr=0x%llx far=0x%llx lr=0x%llx sp=0x%llx aux=0x%llx\n",
++				    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
++				panic("SWEET CPU: cpu=%u timeout stage=0x%llx esr=0x%llx elr=0x%llx",
++				    i, d[0], d[2], d[3]);
+ 			}
+ 			IOSleep(1);
+ 		}
+@@ -242,6 +251,7 @@
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic("SWEET CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}
++	sweet_sec_diag_reset();
+ 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+ 	IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -1827,26 +1827,32 @@
