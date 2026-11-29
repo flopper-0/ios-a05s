@@ -1,0 +1,519 @@
+Adreno 610 (SM6225 / Galaxy A05s, chip_id 0x06010001) port for hakios-metal.
+
+Targets oosexgang/hakios-xnu-kernel common @ 62e09f850f1f713192228cb9031da256033ede93
+(components/metal/plugin/).
+
+Hardware & ABI changes (verified against Mesa 25.0.7 a6xx_gen1_low & RedwoodGPU):
+  1. a6xx.hpp: Adreno 610 chip_id 0x06010001, 1 SP / 1 CCU, 128 KiB GMEM @ 0x00100000,
+     8 KiB per-CCU sysmem color/depth caches, GMEM CCU HALF fraction (0x0fa00001) and
+     sysmem CCU (0x01000001) with GMEM_FAST_CLEAR_DISABLE, 16 VSC pipes, 64-unit
+     instruction cache, 16 KiB CS shared memory, wave_granularity=1, fibers_per_sp=2048,
+     512 px max tile width for 128 KiB GMEM, and exact A610 magic_regs.
+  2. compute.{hpp,cpp}: disable gen4 LPAC register copies (HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1)
+     and implement Mesa's !supports_double_threadsize compute threadsize quirk (THREAD128 in
+     SP_CS_CTRL_REG0 / HLSQ_CS_CNTL_1, real THREAD64 in HLSQ_FS_CNTL_0).
+  3. render.cpp: add kGmemBase (0x00100000) to GMEM framebuffer-fetch TEX_CONST_4, skip
+     gen4-only RB_UNKNOWN_8A00..8A30 shading-rate regs, emit CP_WAIT_FOR_ME before
+     CP_DRAW_INDIRECT_MULTI (indirect_draw_wfm_quirk), guard FS doubleThreadsize, and use
+     kNumVscPipes in gmemBinningTrace.
+  4. texture.cpp: fall back bicubic sampler filter to A6XX_TEX_LINEAR (A610 lacks TP cubic).
+  5. iokit_transport.cpp: open RedwoodGPU first (fallback HakiosGPU).
+  6. fake_gpu.{hpp,cpp}: mirror A610 params/LPAC/GMEM base.
+  7. plugin/HakiosMetalCA.m: support bundle off/clients control files, set
+     CA_USE_CGTEXTUREDATA=0 and supportsExtendedXR10Formats=NO for iOS 16.7.16 (20H392),
+     and gate the iOS 16.5/26 edr_scale stand-in on ca-share QuartzCore-default.metallib.
+
+diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
+--- a/include/hakios-metal/a6xx.hpp
++++ b/include/hakios-metal/a6xx.hpp
+@@ -27,18 +27,20 @@
+ // From Mesa's src/freedreno/common/freedreno_devices.py: the entry for chip_id ...06030500 ("Adreno 7c+ Gen 3", every
+ // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
+ 
+-inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+-inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
+-inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
+-// CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
+-// the blob allows 128 but 128 hangs this generation, so 127 it is (a longer shader is fetched past the preload).
+-inline constexpr uint32_t kInstrCacheSize = 127;             // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
+-inline constexpr uint32_t kFibersPerSp = 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
+-inline constexpr uint32_t kNumSpCores = 2;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
+-inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
++// Adreno 610 (SM6225 / Galaxy A05s, chip_id 0x06010001): Mesa 25.0.7 a6xx_base + a6xx_gen1_low, num_ccu = 1.
++inline constexpr uint32_t kChipId = 0x06010001;              // not-in-headers: SM6225 Adreno 610 (freedreno_devices.py GPUId(610))
++inline constexpr bool kHasLpac = false;                      // not-in-headers: freedreno_devices.py a6xx_gen1_low (no LPAC)
++inline constexpr bool kSupportsDoubleThreadsize = false;     // not-in-headers: freedreno_devices.py a6xx_gen1_low.supports_double_threadsize
++inline constexpr bool kHasTexFilterCubic = false;            // not-in-headers: freedreno_devices.py a6xx_gen1_low (no TP cubic filter)
++inline constexpr bool kHasLegacyPipelineShadingRate = false; // not-in-headers: freedreno_devices.py a6xx_gen1_low (no RB_UNKNOWN_8A00..8A30)
++inline constexpr bool kIndirectDrawWfmQuirk = true;          // not-in-headers: freedreno_devices.py a6xx_gen1_low.indirect_draw_wfm_quirk
++inline constexpr uint32_t kInstrCacheSize = 64;              // not-in-headers: freedreno_devices.py a6xx_gen1_low.instr_cache_size
++inline constexpr uint32_t kFibersPerSp = 128 * 16;           // not-in-headers: freedreno_devices.py A610 fibers_per_sp
++inline constexpr uint32_t kNumSpCores = 1;                   // not-in-headers: freedreno_devices.py A610 num_sp_cores = num_ccu = 1
++inline constexpr uint32_t kCsSharedMemSize = 16 * 1024;      // not-in-headers: freedreno_devices.py A610 cs_shared_mem_size
+ inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
+ inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
+-inline constexpr uint32_t kWaveGranularity = 2;              // not-in-headers: freedreno_devices.py, the A635 entry (wave_granularity)
++inline constexpr uint32_t kWaveGranularity = 1;              // not-in-headers: freedreno_devices.py A610 wave_granularity
+ // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
+ // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
+ inline constexpr uint32_t kRegidNone = 0xfc;                 // not-in-headers: ir3/instr-a3xx.h INVALID_REG = regid(63, 0)
+@@ -1390,31 +1392,32 @@
+ 
+ // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
+ // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
+-inline constexpr uint32_t kMagicPcPowerCntl = 1;                  // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
+-inline constexpr uint32_t kMagicTpl1DbgEcoCntl = 0x05008000;      // not-in-headers: freedreno_devices.h __info14 .magic.TPL1_DBG_ECO_CNTL (83918848)
+-inline constexpr uint32_t kMagicGrasDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.h __info14 .magic.GRAS_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicSpChickenBits = 0x00001400;       // not-in-headers: freedreno_devices.h __info14 .magic.SP_CHICKEN_BITS (5120)
+-inline constexpr uint32_t kMagicUcheClientPf = 0x00000084;        // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_CLIENT_PF (132)
+-inline constexpr uint32_t kMagicPcModeCntl = 0x1f;                // not-in-headers: freedreno_devices.h __info14 .magic.PC_MODE_CNTL (31)
+-inline constexpr uint32_t kMagicSpDbgEcoCntl = 0x00000006;        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicRbDbgEcoCntl = 0x04100000;        // not-in-headers: freedreno_devices.h __info14 .magic.RB_DBG_ECO_CNTL (68157440)
+-inline constexpr uint32_t kMagicHlsqDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.h __info14 .magic.HLSQ_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicRbUnknown8E01 = 0;                // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
+-inline constexpr uint32_t kMagicVpcDbgEcoCntl = 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
+-inline constexpr uint32_t kMagicUcheUnknown0E12 = 1;              // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_UNKNOWN_0E12
+-// and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on
+-inline constexpr bool kHasGmemFastClear = true;                   // not-in-headers: freedreno_devices.h __info14 .has_gmem_fast_clear
+-inline constexpr bool kConcurrentResolve = false;                 // not-in-headers: freedreno_devices.h __info14 has no .concurrent_resolve (false)
+-inline constexpr bool kHasEarlyPreamble = false;                  // not-in-headers: freedreno_devices.h __info14 has no .has_early_preamble (a6xx_gen4 leaves it off)
+-inline constexpr uint32_t kNumCcu = 2;                            // not-in-headers: freedreno_devices.h __info14 .num_ccu
+-inline constexpr uint32_t kSysmemPerCcuDepthCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_depth_cache_size (65536)
+-inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_color_cache_size (65536)
+-// tiled rendering: the on-chip memory and the tile grid (a6xx_gen4 / adreno_7c3 in freedreno_devices.py)
+-inline constexpr uint32_t kGmemBytes = 512 * 1024;                // not-in-headers: freedreno_devices.py adreno_7c3 gmem_size (Linux a6xx_gpu adreno_7c3 SZ_512K)
+-inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
+-inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
+-inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;       // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_align_w/h (the event blit's granule)
+-inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1008;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
++inline constexpr uint32_t kMagicPcPowerCntl = 0;                  // not-in-headers: freedreno_devices.py A610 magic.PC_POWER_CNTL
++inline constexpr uint32_t kMagicTpl1DbgEcoCntl = 0;               // not-in-headers: freedreno_devices.py A610 magic.TPL1_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicGrasDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.py A610 magic.GRAS_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicSpChickenBits = 0;                // not-in-headers: freedreno_devices.py A610 magic.SP_CHICKEN_BITS
++inline constexpr uint32_t kMagicUcheClientPf = 0x00000004;        // not-in-headers: freedreno_devices.py A610 magic.UCHE_CLIENT_PF
++inline constexpr uint32_t kMagicPcModeCntl = 0xf;                 // not-in-headers: freedreno_devices.py A610 magic.PC_MODE_CNTL
++inline constexpr uint32_t kMagicSpDbgEcoCntl = 0x0;               // not-in-headers: freedreno_devices.py A610 magic.SP_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicRbDbgEcoCntl = 0x04100000;        // not-in-headers: freedreno_devices.py A610 magic.RB_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicHlsqDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.py A610 magic.HLSQ_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicRbUnknown8E01 = 0x00000001;       // not-in-headers: freedreno_devices.py A610 magic.RB_UNKNOWN_8E01
++inline constexpr uint32_t kMagicVpcDbgEcoCntl = 0x0;              // not-in-headers: freedreno_devices.py A610 magic.VPC_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicUcheUnknown0E12 = 0x10000000;     // not-in-headers: freedreno_devices.py A610 magic.UCHE_UNKNOWN_0E12
++// and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on (a6xx_gen1_low / A610)
++inline constexpr bool kHasGmemFastClear = false;                  // not-in-headers: freedreno_devices.py a6xx_gen1_low.has_gmem_fast_clear
++inline constexpr bool kConcurrentResolve = false;                 // not-in-headers: freedreno_devices.py A610 concurrent_resolve (false)
++inline constexpr bool kHasEarlyPreamble = false;                  // not-in-headers: freedreno_devices.py a6xx_gen1_low (no early preamble)
++inline constexpr uint32_t kNumCcu = 1;                            // not-in-headers: freedreno_devices.py A610 num_ccu
++inline constexpr uint32_t kSysmemPerCcuDepthCacheSize = 8 * 1024; // not-in-headers: freedreno_devices.py a6xx_gen1_low.sysmem_per_ccu_depth_cache_size
++inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 8 * 1024; // not-in-headers: freedreno_devices.py a6xx_gen1_low.sysmem_per_ccu_color_cache_size
++// tiled rendering: on-chip memory and tile grid (SM6225 Adreno 610 / a6xx_gen1_low)
++inline constexpr uint32_t kGmemBytes = 128 * 1024;                // not-in-headers: SM6225 A610 GMEM size (128 KiB, Linux a6xx_gpu)
++inline constexpr uint32_t kGmemBase = 0x00100000u;                // not-in-headers: SM6225 A610 GMEM_BASE (0x100000, TP framebuffer fetch base)
++inline constexpr uint32_t kGmemCcuColorCacheFraction = 2;         // not-in-headers: freedreno_devices.py a6xx_gen1_low CCUColorCacheFraction.HALF (1 << 1)
++inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;     // not-in-headers: freedreno_devices.py A610 tile_align_w/h
++inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;      // not-in-headers: freedreno_devices.py A610 gmem_align_w/h (event blit granule)
++inline constexpr uint32_t kTileMaxW = 512, kTileMaxH = 1008;      // not-in-headers: 512 px cap keeps 128 KiB GMEM tiles well-proportioned on 1-3 MRTs
+ // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
+ // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
+ inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
+@@ -4093,16 +4096,21 @@
+ // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
+ // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
+ constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
++constexpr a6xx_ccu_cache_size kGmemCcuColorCacheSize =
++    kGmemCcuColorCacheFraction == 1 ? CCU_CACHE_SIZE_FULL :
++    kGmemCcuColorCacheFraction == 2 ? CCU_CACHE_SIZE_HALF :
++    kGmemCcuColorCacheFraction == 4 ? CCU_CACHE_SIZE_QUARTER : CCU_CACHE_SIZE_EIGHTH;
+ constexpr uint32_t rbCcuCntlGmem() {
+     return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
+-           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
+-}
+-static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip computes for this chip");
++           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(kGmemCcuColorCacheSize) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
++}
++static_assert(rbCcuCntlSysmem() == 0x01000001u, "A610 sysmem CCU layout (color@8KiB, fast clear disabled)");
++static_assert(rbCcuCntlGmem() == 0x0fa00001u, "A610 GMEM CCU layout (color@124KiB HALF, fast clear disabled)");
+ 
+ // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
+ // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
+ // each bin; a tile then draws only those (CP_SET_BIN_DATA5, CP_SET_VISIBILITY_OVERRIDE 0, the draws USE_VISIBILITY)
+-inline constexpr uint32_t kNumVscPipes = 32;                      // not-in-headers: freedreno_devices.py A635 num_vsc_pipes
++inline constexpr uint32_t kNumVscPipes = 16;                      // not-in-headers: freedreno_devices.py A610 num_vsc_pipes
+ inline constexpr uint32_t REG_A6XX_VSC_BIN_SIZE = 0x0c02;                                    // a6xx.xml.h:4147  WIDTH >> 5 at 0, HEIGHT >> 4 at 8
+ inline constexpr uint32_t REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS = 0x0c03;                      // a6xx.xml.h:4164  64-bit: each pipe's draw-stream size written back
+ inline constexpr uint32_t REG_A6XX_VSC_BIN_COUNT = 0x0c06;                                   // a6xx.xml.h:4167  NX at 1, NY at 11
+diff --git a/include/hakios-metal/compute.hpp b/include/hakios-metal/compute.hpp
+--- a/include/hakios-metal/compute.hpp
++++ b/include/hakios-metal/compute.hpp
+@@ -106,7 +106,7 @@
+ struct Options {
+     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
+     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
+-    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
++    bool hlsqCopies = a6xx::kHasLpac; // gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1 (false on A610)
+     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
+     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
+     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
+diff --git a/include/hakios-metal/fake_gpu.hpp b/include/hakios-metal/fake_gpu.hpp
+--- a/include/hakios-metal/fake_gpu.hpp
++++ b/include/hakios-metal/fake_gpu.hpp
+@@ -205,11 +205,10 @@
+     void resume();
+ 
+     // what the kernel says about this GPU, for the fake to say the same and for a test to check it does
+-    static constexpr uint64_t kChipId = 0x06030500;      // dt qcom,chipid: an A635-family part, "Adreno 7c+ Gen 3" to Mesa
+-    static constexpr uint64_t kSpeedBin = 0x75;          // the phone's fuse value above the chip id, as the probe read it
+-                                                         // (0x7506030500 on 28 October); Mesa's named row for this part
+-    static constexpr uint64_t kGmemBytes = 512 * 1024;
+-    static constexpr uint64_t kMaxFrequencyHz = 550000000;
++    static constexpr uint64_t kChipId = a6xx::kChipId;   // SM6225 Adreno 610 (0x06010001)
++    static constexpr uint64_t kSpeedBin = 0;
++    static constexpr uint64_t kGmemBytes = a6xx::kGmemBytes;
++    static constexpr uint64_t kMaxFrequencyHz = 300000000;
+ 
+ private:
+     struct UboDescriptor {
+diff --git a/src/compute.cpp b/src/compute.cpp
+--- a/src/compute.cpp
++++ b/src/compute.cpp
+@@ -184,8 +184,11 @@
+     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
+         return refuse(why, std::string(k.name) + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
+     }
+-    a6xx_threadsize threadsize = k.doubleThreadsize ? THREAD128 : THREAD64;
+-    uint32_t subgroup = k.doubleThreadsize ? 2 * kThreadsizeBase : kThreadsizeBase;
++    // Mesa 25.0.7 fd6_program.cc:174 & fd6_compute.cc:97-116 (a6xx_gen1_low !supports_double_threadsize):
++    // SP_CS_CTRL_REG0 & HLSQ_CS_CNTL_1 take THREAD128 while HLSQ_FS_CNTL_0 carries the real threadsize (THREAD64).
++    a6xx_threadsize threadsize = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? THREAD128 : THREAD64;
++    a6xx_threadsize csThreadsize = kSupportsDoubleThreadsize ? threadsize : THREAD128;
++    uint32_t subgroup = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? 2 * kThreadsizeBase : kThreadsizeBase;
+ 
+     // --- the buffers: one descriptor per IBO slot, sized as the kernel declared or as the buffer is ---
+     uint32_t nibo = std::max(k.numBufs, k.numIbos);
+@@ -454,7 +457,7 @@
+         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
+     }
+     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
+-        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
++        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, csThreadsize, k.mergedRegs, k.earlyPreamble));
+     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
+     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
+     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
+@@ -463,8 +466,11 @@
+         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
+     }
+     {
+-        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
++        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(csThreadsize)};
+         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
++        if (!kSupportsDoubleThreadsize) {
++            reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(threadsize));
++        }
+         if (o.hlsqCopies) {
+             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
+         }
+diff --git a/src/render.cpp b/src/render.cpp
+--- a/src/render.cpp
++++ b/src/render.cpp
+@@ -683,7 +683,7 @@
+                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
+                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
+                 d.dword[3] = 0;
+-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
++                d.dword[4] = kGmemBase + gmem->base[kt.fbTarget - 1u];
+                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+             }
+@@ -1598,7 +1598,7 @@
+     for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
+         if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+     }
+-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
++    const a6xx_threadsize fsThreads = (kSupportsDoubleThreadsize && fs.k.doubleThreadsize) ? THREAD128 : THREAD64;
+     const uint32_t* ij = fs.ijRegid;
+ 
+     if (whole) {
+@@ -2004,10 +2004,12 @@
+         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
+         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
+         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
++        if (kHasLegacyPipelineShadingRate) {
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
++        }
+         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
+         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
+         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
+@@ -2110,6 +2112,7 @@
+         event(stream, ZPASS_DONE);
+     }
+     if (indirect) {
++        if (kIndirectDrawWfmQuirk) stream.waitForMe();
+         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
+         // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
+         const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
+@@ -2513,7 +2516,7 @@
+         // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
+         for (uint32_t k = 0; o.gmemBinningTrace && k < 3; k++) {
+             const uint64_t at = drawSizes + kVscTraceAt + 0x80 * (k + 1);
+-            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | 32u << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
++            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | kNumVscPipes << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
+             stream.packet(CP_REG_TO_MEM, w, 3);
+         }
+     }
+diff --git a/src/texture.cpp b/src/texture.cpp
+--- a/src/texture.cpp
++++ b/src/texture.cpp
+@@ -1334,7 +1334,7 @@
+     }
+     // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+     // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
+-    auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
++    auto filter = [](uint32_t m) { return m == 2 ? (a6xx::kHasTexFilterCubic ? A6XX_TEX_CUBIC : A6XX_TEX_LINEAR) : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
+     f.min = filter(d.minFilter);
+     f.mag = filter(d.magFilter);
+     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
+diff --git a/src/compiler.cpp b/src/compiler.cpp
+--- a/src/compiler.cpp
++++ b/src/compiler.cpp
+@@ -1257,7 +1257,7 @@
+ 
+ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+     if (theCompiler() == nullptr) {
+-        refuse(why, "ir3 has no compiler for chip 0x06030500");
++        refuse(why, "ir3 has no compiler for chip 0x06010001");
+         return nullptr;
+     }
+     Translation t;
+@@ -1516,7 +1516,7 @@
+ 
+ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
+                              std::vector<uint8_t>* mask, std::string* why) {
+-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
++    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06010001");
+     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
+     KnownBuffer none;
+     none.binding = binding;
+@@ -1586,7 +1586,7 @@
+ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
+                                            const KnownBuffer* known) {
+     if (theCompiler() == nullptr) {
+-        refuse(why, "ir3 has no compiler for chip 0x06030500");
++        refuse(why, "ir3 has no compiler for chip 0x06010001");
+         return nullptr;
+     }
+     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
+diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
+--- a/src/fake_gpu.cpp
++++ b/src/fake_gpu.cpp
+@@ -594,7 +594,7 @@
+         const uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
+         const uint64_t cache = uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT)) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
+                                uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT)) << 21;
+-        if (pitch != uint64_t(binW) * bpp || base + uint64_t(binW) * binH * bpp > cache ||
++        if (pitch != uint64_t(binW) * bpp || base < a6xx::kGmemBase || (base - a6xx::kGmemBase) + uint64_t(binW) * binH * bpp > cache ||
+             fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
+             fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
+             fault(who + text(": a GMEM read of pitch %llu at %#llx: ", pitch, base) + text("not the %llu-pixel bin's rows, ", binW) +
+@@ -752,13 +752,15 @@
+         fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
+         return false;
+     }
+-    if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
+-        fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
+-        return false;
+-    }
+-    if (reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
+-        fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
+-        return false;
++    if (a6xx::kHasLpac) {
++        if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
++            fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
++            return false;
++        }
++        if (reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
++            fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
++            return false;
++        }
+     }
+     uint32_t nd0 = reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
+     uint32_t dim = fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__MASK, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__SHIFT);
+@@ -2630,15 +2632,15 @@
+         case kParamChipId: p->value = kChipId | kSpeedBin << 32; return 0;
+         case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
+         case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
+-        case kParamGmemBase: p->value = 0; return 0;
++        case kParamGmemBase: p->value = a6xx::kGmemBase; return 0;
+         case kParamPriorities: p->value = 1; return 0;
+         case kParamPpPgtable: p->value = 0; return 0;
+         case kParamFaults: p->value = stats_.recoveries; return 0;
+         case kParamSuspends: p->value = 0; return 0;
+         case kParamHighestBankBit: p->value = 14; return 0;
+         case kParamRaytracing: p->value = 0; return 0;
+-        case kParamUbwcSwizzle: p->value = 6; return 0;
+-        case kParamMacrotileMode: p->value = 1; return 0;
++        case kParamUbwcSwizzle: p->value = 7; return 0;
++        case kParamMacrotileMode: p->value = 0; return 0;
+         default: return EINVAL;                                      // (kIOReturnBadArgument there: VA_START, VA_SIZE among them)
+         }
+     }
+diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
+--- a/src/iokit_transport.cpp
++++ b/src/iokit_transport.cpp
+@@ -65,16 +65,21 @@
+ }  // namespace
+ 
+ std::unique_ptr<Transport> openKernelGpu(std::string* why) {
+-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
++    const char* serviceName = "RedwoodGPU";
++    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(serviceName));
+     if (s == 0) {
+-        *why = "no HakiosGPU service: the kernel has not started the GPU (gpu=1, the firmware in fw-gpu/, the phone)";
++        serviceName = "HakiosGPU";
++        s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(serviceName));
++    }
++    if (s == 0) {
++        *why = "no RedwoodGPU or HakiosGPU service: the kernel has not started the Adreno GPU";
+         return nullptr;
+     }
+     io_connect_t c = 0;
+     kern_return_t r = IOServiceOpen(s, mach_task_self(), 0, &c);
+     IOObjectRelease(s);
+     if (r != KERN_SUCCESS) {
+-        *why = "HakiosGPU would not open: error " + std::to_string(r);
++        *why = std::string(serviceName) + " would not open: error " + std::to_string(r);
+         return nullptr;
+     }
+     return std::unique_ptr<Transport>(new KernelGpu(c));
+diff --git a/plugin/HakiosMetalCA.m b/plugin/HakiosMetalCA.m
+--- a/plugin/HakiosMetalCA.m
++++ b/plugin/HakiosMetalCA.m
+@@ -1705,7 +1705,7 @@
+ 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil, *label = nil, *chosen = nil;
+ 	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *variant = nil;
+ 
+-	if (name != nil && [name hasPrefix:@"edr_scale_"]) {
++	if (name != nil && [name hasPrefix:@"edr_scale_"] && access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0) {
+ 		/* the stand-in at compile time too: the window server gets edr_scale by a road the library hooks do not see,
+ 		 * and the later CoreAnimation's reads buffers iOS 16.5's never binds (see hm_stand_ins) */
+ 		static NSData *copies[2];
+@@ -1780,6 +1780,7 @@
+ 	return variant != nil ? variant : own;
+ }
+ 
++#ifdef HAKIOS_METAL_WITH_M2V
+ /* The same choice for UniXNU's Metal on Vulkan (metal_m2v=1), whose functions are its own objects: by the function's name,
+  * its label and the pipeline's (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()). */
+ static const void *
+@@ -1823,6 +1824,7 @@
+ 	*length = [variant length];
+ 	return [variant bytes];         /* (the dictionary keeps it for good) */
+ }
++#endif
+ 
+ static void
+ hm_dump_function(const char *label, id function, const char *key, const hakios_metal_constant *constants, unsigned count)
+@@ -2024,8 +2026,10 @@
+ static NSString *
+ hm_stand_in(NSString *name, BOOL found)
+ {
++	const BOOL hasSharedCA = access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0;
+ 	for (size_t i = 0; name != nil && i < sizeof(hm_stand_ins) / sizeof(hm_stand_ins[0]); i++) {
+-		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || hm_stand_ins[i][2][0] != 0)) {
++		const BOOL force = hm_stand_ins[i][2][0] != 0 && hasSharedCA;
++		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || force)) {
+ 			return [NSString stringWithUTF8String:hm_stand_ins[i][1]];
+ 		}
+ 	}
+@@ -2218,6 +2222,7 @@
+ 	});
+ }
+ 
++#ifdef HAKIOS_METAL_WITH_M2V
+ /* UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h), there when the bundle is linked with it (M2V=1) */
+ extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
+ 				   void (*missing)(const char *, const char *)) __attribute__((weak_import));
+@@ -2234,6 +2239,7 @@
+ {
+ 	hm_print("metal2vulkan: no -[%s %s]\n", class, selector);
+ }
++#endif
+ 
+ /*
+  * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
+@@ -2270,7 +2276,35 @@
+ 	if (name == NULL) {
+ 		return false;
+ 	}
+-	if (strcmp(name, "backboardd") == 0) {
++	/* Kill switch inside the bundle (reachable even by sandboxed apps): if present, hand out no device. */
++	if (access("/System/Library/Extensions/HakiosMetal.bundle/off", F_OK) == 0) {
++		return false;
++	}
++	/* Optional clients whitelist file inside the bundle (whitespace/comma-separated: NAME, *, or -NAME). */
++	{
++		FILE *cf = fopen("/System/Library/Extensions/HakiosMetal.bundle/clients", "r");
++		if (cf != NULL) {
++			char buf[1024] = "";
++			size_t n = fread(buf, 1, sizeof(buf) - 1, cf);
++			buf[n] = '\0';
++			fclose(cf);
++			bool matched = false, denied = false;
++			for (char *p = buf; *p != '\0'; ) {
++				while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
++				if (*p == '\0') break;
++				char *start = p;
++				while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') p++;
++				char saved = *p;
++				*p = '\0';
++				if (start[0] == '-' && strcmp(start + 1, name) == 0) denied = true;
++				else if (strcmp(start, "*") == 0 || strcmp(start, name) == 0) matched = true;
++				*p = saved;
++			}
++			if (denied) return false;
++			if (matched) return true;
++		}
++	}
++	if (strcmp(name, "backboardd") == 0 || strcmp(name, "hakios-metal-probe") == 0) {
+ 		return true;
+ 	}
+ 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+@@ -2344,6 +2378,7 @@
+ 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+ 		}
+ 	}
++#ifdef HAKIOS_METAL_WITH_M2V
+ 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
+ 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
+ 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")) {
+@@ -2499,6 +2534,7 @@
+ 		native_bridge_metal_first_problem(problem, sizeof(problem));
+ 		hm_print("no metal2vulkan device (%s): hakios-metal's instead\n", problem);
+ 	}
++#endif
+ 	hm_library_stand_ins();
+ 	ca_prof_start();
+ 	/* (hakios) the window server's compiled stages kept on disk (hakios-metal: compileStage's cache), so that a
+@@ -2534,6 +2570,9 @@
+ 		}
+ 	}
+ 	setenv("HAKIOS_METAL_LISTING", "0", 0);
++	/* iOS 16.7.16 (20H392): stop QuartzCore uploading Apple-GPU-tiled CGImageTextureData directly. */
++	setenv("CA_USE_CGTEXTUREDATA", "0", 0);
++	setenv("CI_USE_MTL_DAG_FOR_CIKL_SRC", "0", 0);
+ 	hm_ensure_spi([self class]);
+ 	hm_functions_encode_from_metadata();
+ 	self = [super init];
+@@ -2613,6 +2652,7 @@
+  * it set rotation 3 over the display surface with NO answered here as well -- so the answer is the truth for whoever
+  * does ask, not what keeps backboardd going. */
+ - (BOOL)supportsRenderTargetTextureRotation { return NO; }
++- (BOOL)supportsExtendedXR10Formats { return NO; }
+ 
+ /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
+  * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by

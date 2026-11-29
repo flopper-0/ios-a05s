@@ -1,0 +1,14 @@
+SM6225 Adreno 610 (Galaxy A05s): set highest_bank_bit = 14 (matches RedwoodGPU NC_MODE_CNTL=0xb).
+
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -457,7 +457,7 @@
+         cs_shared_mem_size = 16 * 1024,
+         wave_granularity = 1,
+         fibers_per_sp = 128 * 16,
+-        highest_bank_bit = 13,
++        highest_bank_bit = 14,
+         ubwc_swizzle = 0x7,
+         macrotile_mode = 0,
+         magic_regs = dict(
