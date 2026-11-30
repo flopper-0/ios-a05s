@@ -1,4 +1,4 @@
-Adreno 610 (SM6225 / Galaxy A05s, chip_id 0x06010001) port for hakios-metal.
+Adreno 610 (SM6225 / Galaxy A05s, chip_id 0x06010001) port for hakios-metal (v2).
 
 Targets oosexgang/hakios-xnu-kernel common @ 62e09f850f1f713192228cb9031da256033ede93
 (components/metal/plugin/).
@@ -8,25 +8,38 @@ Hardware & ABI changes (verified against Mesa 25.0.7 a6xx_gen1_low & RedwoodGPU)
      8 KiB per-CCU sysmem color/depth caches, GMEM CCU HALF fraction (0x0fa00001) and
      sysmem CCU (0x01000001) with GMEM_FAST_CLEAR_DISABLE, 16 VSC pipes, 64-unit
      instruction cache, 16 KiB CS shared memory, wave_granularity=1, fibers_per_sp=2048,
-     512 px max tile width for 128 KiB GMEM, and exact A610 magic_regs.
+     512 px max tile width for 128 KiB GMEM, kHasCpRegWrite=true (CP_REG_WRITE 0x6d &
+     CP_COND_REG_EXEC 0x47), Apple Clang 16 constexpr fui(), and exact A610 magic_regs.
   2. compute.{hpp,cpp}: disable gen4 LPAC register copies (HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1)
      and implement Mesa's !supports_double_threadsize compute threadsize quirk (THREAD128 in
      SP_CS_CTRL_REG0 / HLSQ_CS_CNTL_1, real THREAD64 in HLSQ_FS_CNTL_0).
-  3. render.cpp: add kGmemBase (0x00100000) to GMEM framebuffer-fetch TEX_CONST_4, skip
-     gen4-only RB_UNKNOWN_8A00..8A30 shading-rate regs, emit CP_WAIT_FOR_ME before
-     CP_DRAW_INDIRECT_MULTI (indirect_draw_wfm_quirk), guard FS doubleThreadsize, and use
-     kNumVscPipes in gmemBinningTrace.
-  4. texture.cpp: fall back bicubic sampler filter to A6XX_TEX_LINEAR (A610 lacks TP cubic).
-  5. iokit_transport.cpp: open RedwoodGPU first (fallback HakiosGPU).
-  6. fake_gpu.{hpp,cpp}: mirror A610 params/LPAC/GMEM base.
-  7. plugin/HakiosMetalCA.m: support bundle off/clients control files, set
-     CA_USE_CGTEXTUREDATA=0 and supportsExtendedXR10Formats=NO for iOS 16.7.16 (20H392),
-     and gate the iOS 16.5/26 edr_scale stand-in on ca-share QuartzCore-default.metallib.
+  3. compiler.cpp & c_api.cpp: guard fragment IR3_SINGLE_OR_DOUBLE and kernel execution
+     width by a6xx::kSupportsDoubleThreadsize (prevents 128-thread FS waves on A610);
+     export hakios_metal_cb_wait_scheduled() to drain deferred recording.
+  4. command.cpp: use a6xx::kNumSpCores, a6xx::kFibersPerSp, and a6xx::kNumVscPipes
+     instead of hardcoded A635 (2 SP / 4096 fibers / 32 VSC pipes) values.
+  5. render.cpp: emit RB_RENDER_CNTL via CP_REG_WRITE(TRACK_RENDER_CNTL) (with
+     CP_COND_REG_EXEC RENDER_MODE guard in GMEM draw bodies and BINNING bit in binning
+     pass) and PC_MULTIVIEW_CNTL via CP_REG_WRITE(UNK_EVENT_WRITE), pass both through
+     appendDeduped(), add kGmemBase (0x00100000) to GMEM fb-fetch TEX_CONST_4, skip
+     gen4-only RB_UNKNOWN_8A00..8A30, emit CP_WAIT_FOR_ME before indirect draws, guard
+     FS doubleThreadsize, and use kNumVscPipes in gmemBinningTrace.
+  6. texture.cpp: fall back bicubic sampler filter to A6XX_TEX_LINEAR (A610 lacks TP cubic).
+  7. iokit_transport.cpp: open RedwoodGPU first (fallback HakiosGPU).
+  8. fake_gpu.{hpp,cpp}: mirror A610 params/LPAC/GMEM base and handle CP_REG_WRITE +
+     CP_COND_REG_EXEC.
+  9. plugin/HakiosMetalCA.m: default hm_gmem_draws() to 0 (sysmem) on A610's 128 KiB
+     GMEM, drain _sent and call hakios_metal_cb_wait_scheduled() in -waitUntilScheduled
+     so RedwoodGPU stamps SweetSurface::drawn before swap(), support bundle off/clients
+     control files, set CA_USE_CGTEXTUREDATA=0 and supportsExtendedXR10Formats=NO for
+     iOS 16.7.16 (20H392), gate iOS 16.5/26 edr_scale stand-in on ca-share metallib,
+     and wrap optional M2V hooks in #ifdef HAKIOS_METAL_WITH_M2V.
+ 10. tools/probe.cpp: Apple Clang 16 -Wall -Wextra -Werror fixes.
 
 diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
 --- a/include/hakios-metal/a6xx.hpp
 +++ b/include/hakios-metal/a6xx.hpp
-@@ -27,18 +27,20 @@
+@@ -27,18 +27,21 @@
  // From Mesa's src/freedreno/common/freedreno_devices.py: the entry for chip_id ...06030500 ("Adreno 7c+ Gen 3", every
  // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
  
@@ -46,6 +59,7 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
 +inline constexpr bool kHasTexFilterCubic = false;            // not-in-headers: freedreno_devices.py a6xx_gen1_low (no TP cubic filter)
 +inline constexpr bool kHasLegacyPipelineShadingRate = false; // not-in-headers: freedreno_devices.py a6xx_gen1_low (no RB_UNKNOWN_8A00..8A30)
 +inline constexpr bool kIndirectDrawWfmQuirk = true;          // not-in-headers: freedreno_devices.py a6xx_gen1_low.indirect_draw_wfm_quirk
++inline constexpr bool kHasCpRegWrite = true;                 // not-in-headers: freedreno_devices.py a6xx_base.has_cp_reg_write (true on gen1/A610)
 +inline constexpr uint32_t kInstrCacheSize = 64;              // not-in-headers: freedreno_devices.py a6xx_gen1_low.instr_cache_size
 +inline constexpr uint32_t kFibersPerSp = 128 * 16;           // not-in-headers: freedreno_devices.py A610 fibers_per_sp
 +inline constexpr uint32_t kNumSpCores = 1;                   // not-in-headers: freedreno_devices.py A610 num_sp_cores = num_ccu = 1
@@ -57,7 +71,33 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
  // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
  inline constexpr uint32_t kRegidNone = 0xfc;                 // not-in-headers: ir3/instr-a3xx.h INVALID_REG = regid(63, 0)
-@@ -1390,31 +1392,32 @@
+@@ -354,13 +357,25 @@
+     CP_MEM_TO_REG = 0x42,          // adreno_pm4.xml.h:285
+     CP_SET_DRAW_STATE = 0x43,      // adreno_pm4.xml.h:271
+     CP_EVENT_WRITE = 0x46,         // adreno_pm4.xml.h:234
++    CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml:464    conditional packet skip (tu6_emit_render_cntl)
+     CP_SET_AMBLE = 0x55,           // adreno_pm4.xml.h:332  the IBs the CP runs around a context switch
+     CP_CONTEXT_REG_BUNCH = 0x5c,   // adreno_pm4.xml.h:292  (register, value) pairs: turnip's stream-out disable and VFD_FETCH strides use it; not needed with type4
+     CP_SET_MODE = 0x63,            // adreno_pm4.xml.h:307  Gallium writes 1 so that CP_SET_DRAW_STATE runs at once, 0 at batch start and pass begin
+     CP_SET_VISIBILITY_OVERRIDE = 0x64,  // adreno_pm4.xml.h:298  1 word, 1 at a sysmem pass begin (tu_cmd_buffer.cc:2138-2139); undocumented
+     CP_SET_MARKER = 0x65,          // adreno_pm4.xml.h:290
++    CP_REG_WRITE = 0x6d,           // adreno_pm4.xml:613    tracked register write (has_cp_reg_write on gen1/A610)
+     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
+ };
++
++// CP_REG_WRITE tracker values and CP_COND_REG_EXEC RENDER_MODE bits (adreno_pm4.xml:1948-2146, needed when kHasCpRegWrite).
++enum cp_reg_tracker : uint32_t {
++    TRACK_RENDER_CNTL = 0x2,       // adreno_pm4.xml:2119   track RB_RENDER_CNTL, insert WFI on binning/bypass transition
++    UNK_EVENT_WRITE = 0x4,         // adreno_pm4.xml:2126   PC_MULTIVIEW_CNTL workaround (event 0x3f when bit 0 == 0)
++};
++inline constexpr uint32_t CP_COND_REG_EXEC_0_BINNING = 1u << 25;             // adreno_pm4.xml:1975
++inline constexpr uint32_t CP_COND_REG_EXEC_0_GMEM = 1u << 26;                // adreno_pm4.xml:1977
++inline constexpr uint32_t CP_COND_REG_EXEC_0_SYSMEM = 1u << 27;              // adreno_pm4.xml:1979
++inline constexpr uint32_t CP_COND_REG_EXEC_0_MODE_RENDER_MODE = 3u << 28;    // adreno_pm4.xml:1956, 1985
+ 
+ // --- the draw's enums ----------------------------------------------------------------------------------------------------
+ 
+@@ -1390,31 +1405,32 @@
  
  // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
  // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
@@ -115,7 +155,7 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
  // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
  inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
-@@ -3981,30 +3984,8 @@
+@@ -3981,30 +3997,8 @@
  // by 2^23 (exact: a float has 24 significant bits). A finite value round-trips exactly (tests/a6xx_test.cpp holds it
  // to memcpy); NaN gives the quiet NaN, an infinity 0x7f800000 with its sign.
  constexpr uint32_t fui(float f) {
@@ -148,7 +188,18 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  }
  
  // GRAS_CL_VPORT[0]'s six words for a Metal viewport, as turnip's tu6_emit_viewport computes them (tu_pipeline.cc:
-@@ -4093,16 +4074,21 @@
+@@ -4080,7 +4074,9 @@
+ // ...for a sysmem pass: no bins, RENDERING_PASS, BUFFERS_IN_SYSMEM; fd6 and r3d stop there (0x00c00000), turnip adds
+ // EARLY_Z_OR_EARLY_LRZ_LATE_Z on a chip with lrz feedback (0x03c00000): render::Options::binControlLrzFeedback
+ constexpr uint32_t binControlSysmem(bool lrzFeedback) {
+-    return binControl(RENDERING_PASS, BUFFERS_IN_SYSMEM, lrzFeedback ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_LRZ_LATE_Z : LRZ_FEEDBACK_NONE);
++    // Mesa 25.0.7 tu_cmd_buffer.cc:2106-2107 & fd6_gmem.cc:1344: !has_lrz_feedback (A610) requires FORCE_LRZ_WRITE_DIS.
++    return binControl(RENDERING_PASS, BUFFERS_IN_SYSMEM, lrzFeedback ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_LRZ_LATE_Z : LRZ_FEEDBACK_NONE) |
++           (lrzFeedback ? 0u : A6XX_GRAS_BIN_CONTROL_FORCE_LRZ_WRITE_DIS);
+ }
+ 
+ // ...for a GMEM tile: the bin's size, BUFFERS_IN_GMEM; with lrz feedback turnip's EARLY_LRZ_LATE_Z (no binning pass
+@@ -4093,16 +4089,21 @@
  // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
  // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
  constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
@@ -205,6 +256,72 @@ diff --git a/include/hakios-metal/fake_gpu.hpp b/include/hakios-metal/fake_gpu.h
  
  private:
      struct UboDescriptor {
+diff --git a/include/hakios-metal/hakios_metal.h b/include/hakios-metal/hakios_metal.h
+--- a/include/hakios-metal/hakios_metal.h
++++ b/include/hakios-metal/hakios_metal.h
+@@ -574,6 +574,7 @@
+ void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
+ /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
+ void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
++void hakios_metal_cb_wait_scheduled(hakios_metal_cb *cb);
+ void hakios_metal_cb_wait(hakios_metal_cb *cb);
+ enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
+ /* why it ended in HAKIOS_METAL_ERROR, or "" */
+diff --git a/src/c_api.cpp b/src/c_api.cpp
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -367,7 +367,7 @@
+ }
+ 
+ unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel*) { return compute::kMaxLocalThreads; }
+-unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
++unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return (a6xx::kSupportsDoubleThreadsize && k->kernel->kernel.doubleThreadsize) ? 128 : 64; }
+ unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
+ 
+ hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
+@@ -1720,6 +1720,10 @@
+     cb->cb->commit();
+ }
+ 
++void hakios_metal_cb_wait_scheduled(hakios_metal_cb* cb) {
++    syncOne(cb);
++}
++
+ void hakios_metal_cb_wait(hakios_metal_cb* cb) {
+     syncOne(cb);
+     cb->cb->waitUntilCompleted();
+diff --git a/src/command.cpp b/src/command.cpp
+--- a/src/command.cpp
++++ b/src/command.cpp
+@@ -1,5 +1,6 @@
+ #include "hakios-metal/command.hpp"
+ #include "hakios-metal/texture.hpp"
++#include "hakios-metal/a6xx.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -364,7 +365,7 @@
+ void CommandQueue::checkVsc() {
+     std::lock_guard<std::mutex> g(lock_);
+     if (vsc_ == nullptr || vsc_->contents() == nullptr) return;
+-    const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(static_cast<const uint8_t*>(vsc_->contents()) + 32ull * render::kVscDrawPitch + render::kVscOverflowAt);
++    const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(static_cast<const uint8_t*>(vsc_->contents()) + uint64_t(a6xx::kNumVscPipes) * render::kVscDrawPitch + render::kVscOverflowAt);
+     if (word != 0) vscOverflowed_ = true;
+ }
+ 
+@@ -695,9 +696,9 @@
+ }
+ 
+ namespace {
+-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
+-constexpr uint32_t kSpCores = 2;
+-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
++// SP cores and fibers per SP from a6xx.hpp (A610: 1 SP, 128 * 16 fibers/SP)
++constexpr uint32_t kSpCores = a6xx::kNumSpCores;
++constexpr uint32_t kFibersPerSp = a6xx::kFibersPerSp;
+ }  // namespace
+ 
+ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
 diff --git a/src/compute.cpp b/src/compute.cpp
 --- a/src/compute.cpp
 +++ b/src/compute.cpp
@@ -265,7 +382,43 @@ diff --git a/src/render.cpp b/src/render.cpp
      const uint32_t* ij = fs.ijRegid;
  
      if (whole) {
-@@ -2004,10 +2004,12 @@
+@@ -1719,7 +1719,19 @@
+     if (o.renderCntl) {
+         uint32_t flagMrts = 0;
+         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
+-        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
++        const uint32_t rc = o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts);
++        if (kHasCpRegWrite) {
++            // Mesa 25.0.7 tu6_emit_render_cntl / fd6_emit_render_cntl (a6xx_base.has_cp_reg_write):
++            // A610 requires CP_REG_WRITE(TRACK_RENDER_CNTL) so SQE inserts WFI on binning/bypass transitions.
++            if (gmem != nullptr) {
++                const uint32_t cond[2] = {CP_COND_REG_EXEC_0_MODE_RENDER_MODE | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM, 4u};
++                stream.packet(CP_COND_REG_EXEC, cond, 2);
++            }
++            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rc};
++            stream.packet(CP_REG_WRITE, rw, 3);
++        } else {
++            reg(stream, REG_A6XX_RB_RENDER_CNTL, rc);
++        }
+     }
+     // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
+     // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
+@@ -1863,7 +1875,13 @@
+     // each used fetch by Metal buffer index (BASE, SIZE to the bound end, STRIDE); the 32 fetch sizes were zeroed at the
+     // batch start, so an unused fetch reads nothing (fd6_emit.cc:1056-1059).
+     if (o.vfd) {
+-        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
++        if (kHasCpRegWrite) {
++            // Mesa 25.0.7 tu_shader.cc:1919-1926 (has_cp_reg_write): emits extra 0x3f event when multiview is disabled.
++            const uint32_t rw[3] = {UNK_EVENT_WRITE, REG_A6XX_PC_MULTIVIEW_CNTL, 0u};
++            stream.packet(CP_REG_WRITE, rw, 3);
++        } else {
++            reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
++        }
+         reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
+         regs(stream, REG_A6XX_VFD_CONTROL_0,
+              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
+@@ -2004,10 +2022,12 @@
          reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
          regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
          regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
@@ -282,7 +435,7 @@ diff --git a/src/render.cpp b/src/render.cpp
          // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
          // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
          // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
-@@ -2110,6 +2112,7 @@
+@@ -2110,6 +2130,7 @@
          event(stream, ZPASS_DONE);
      }
      if (indirect) {
@@ -290,7 +443,18 @@ diff --git a/src/render.cpp b/src/render.cpp
          // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
          // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
          const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
-@@ -2513,7 +2516,7 @@
+@@ -2464,6 +2485,10 @@
+         reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binning);
+         reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
+         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
++        if (kHasCpRegWrite) {
++            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_BINNING};
++            stream.packet(CP_REG_WRITE, rw, 3);
++        }
+         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
+         reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
+         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
+@@ -2513,7 +2538,7 @@
          // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
          for (uint32_t k = 0; o.gmemBinningTrace && k < 3; k++) {
              const uint64_t at = drawSizes + kVscTraceAt + 0x80 * (k + 1);
@@ -299,6 +463,15 @@ diff --git a/src/render.cpp b/src/render.cpp
              stream.packet(CP_REG_TO_MEM, w, 3);
          }
      }
+@@ -2852,7 +2877,7 @@
+             switch (h.opcode) {
+             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
+             case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
+-            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
++            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM: case CP_REG_WRITE: case CP_COND_REG_EXEC:
+             case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
+                 break;
+             default:
 diff --git a/src/texture.cpp b/src/texture.cpp
 --- a/src/texture.cpp
 +++ b/src/texture.cpp
@@ -314,6 +487,15 @@ diff --git a/src/texture.cpp b/src/texture.cpp
 diff --git a/src/compiler.cpp b/src/compiler.cpp
 --- a/src/compiler.cpp
 +++ b/src/compiler.cpp
+@@ -914,7 +914,7 @@
+     // (tu_shader.cc's SINGLE_OR_DOUBLE): a variant built by hand has its options zeroed, and zero is IR3_SINGLE_ONLY,
+     // which held every fragment stage here to 64. A stage that works across its subgroup keeps 64, the size it was
+     // given before
+-    if (v->type == MESA_SHADER_FRAGMENT && !usesSubgroup(nir)) {
++    if (a6xx::kSupportsDoubleThreadsize && v->type == MESA_SHADER_FRAGMENT && !usesSubgroup(nir)) {
+         v->shader_options.api_wavesize = v->shader_options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+     }
+     t.shader->variants = v;
 @@ -1257,7 +1257,7 @@
  
  std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
@@ -376,7 +558,40 @@ diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
      }
      uint32_t nd0 = reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
      uint32_t dim = fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__MASK, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__SHIFT);
-@@ -2630,15 +2632,15 @@
+@@ -2254,6 +2256,32 @@
+                         return false;
+                     }
+                     memcpy(to, &p[7], 4);
++                }
++                break;
++            }
++            case CP_REG_WRITE: {
++                if (h.count != 3) {
++                    fault("CP_REG_WRITE of other than 3 words");
++                    return false;
++                }
++                const uint32_t r = p[1] & 0x3ffffu;
++                regs_[r] = p[2];
++                written_.insert(r);
++                break;
++            }
++            case CP_COND_REG_EXEC: {
++                if (h.count != 2 || ((p[0] >> 28) & 0xfu) != 3u) {
++                    fault("CP_COND_REG_EXEC not of 2 words or not RENDER_MODE (the one form modelled)");
++                    return false;
++                }
++                const uint32_t bit = binning_ ? CP_COND_REG_EXEC_0_BINNING : inTile_ ? CP_COND_REG_EXEC_0_GMEM : CP_COND_REG_EXEC_0_SYSMEM;
++                if ((p[0] & bit) == 0) {
++                    const uint32_t skip = p[1] & 0x00ffffffu;
++                    if (skip > words - i - 1 - h.count) {
++                        fault("CP_COND_REG_EXEC skips past the end of the stream");
++                        return false;
++                    }
++                    i += skip;
+                 }
+                 break;
+             }
+@@ -2630,15 +2658,15 @@
          case kParamChipId: p->value = kChipId | kSpeedBin << 32; return 0;
          case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
          case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
@@ -550,6 +765,34 @@ diff --git a/plugin/HakiosMetalCA.m b/plugin/HakiosMetalCA.m
  
  /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
   * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
+@@ -6403,7 +6443,9 @@
+ 		size_t size = sizeof(args) - 1;
+ 		const char *at;
+ 
+-		draws = 56;
++		/* A610 has 128 KiB GMEM (vs 512 KiB on A635): @3x multi-MRT passes split into 100-450+ tiles without binning,
++		 * which can exceed RedwoodGPU's 1000 ms freeBuffer timeout. Default to sysmem (0); override via metal_gmem_draws=N. */
++		draws = 0;
+ 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_gmem_draws=")) != NULL) {
+ 			draws = atoi(at + strlen("metal_gmem_draws="));
+ 		}
+@@ -7131,8 +7173,14 @@
+ 	if (!_committed) {
+ 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
+ 			"this plug-in returns\n");
+-	}
+-	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
++		return;
++	}
++	if (_sent != NULL) {
++		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
++		dispatch_semaphore_signal(_sent);
++	}
++	/* Ensure deferred recording has actually called kMsmGemSubmit so RedwoodGPU stamps surface->drawn before swap(). */
++	hakios_metal_cb_wait_scheduled(_cb);
+ }
+ 
+ - (void)waitUntilCompleted
 diff --git a/tools/probe.cpp b/tools/probe.cpp
 --- a/tools/probe.cpp
 +++ b/tools/probe.cpp
