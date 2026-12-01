@@ -3,6 +3,15 @@ name: xnu
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: GitHub-hosted macOS runner pool (switch if macos-15 queues/stalls)
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+          - macos-latest
       macos_version:
         description: macOS release whose xnu to build (13.5 = xnu-8796, iOS 16 era)
         default: "13.5"
@@ -41,9 +50,9 @@ env:
 
 jobs:
   build:
-    # macos-15 has Xcode 15.4 pre-installed and avoids macOS 14 capacity queue limits:
-    # its iig matches the xnu-8796 IORPC ABI
-    runs-on: macos-15
+    # Default macos-15-intel (separate x64 pool with Xcode 16, avoiding macos-15 stalls);
+    # switchable from the workflow_dispatch runner dropdown (macos-15 / macos-26 / macos-latest).
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -91,9 +100,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
           restore-keys: |
-            ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+            ccache-${{ runner.arch }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
         working-directory: dxb

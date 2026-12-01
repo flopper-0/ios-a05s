@@ -3,13 +3,22 @@ name: gpu-eagl
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: GitHub-hosted macOS runner pool (switch if macos-15 queues/stalls)
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+          - macos-latest
       highest_bank_bit:
         description: Adreno 610 highest_bank_bit (14 for SM-A057G & spes)
         default: "14"
 
 jobs:
   build-eagl:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
