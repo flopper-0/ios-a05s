@@ -1,0 +1,602 @@
+A05s: Fix front-buffer tearing / black diagonal bands via IOSurface useCount & VIG0 latch sync.
+
+Root cause of the black/grey slanted trapezoid glitches during scrolling and animations:
+1. IOSurfaceRootUserClient::trapUseCount() in SweetSurface.cpp was a no-op stub, so
+   sh->useCount (offset 0x18) was permanently 0 and IOSurfaceIsInUse() always returned false.
+   QuartzCore therefore ping-ponged between only 2 display surfaces (surface 2 <-> surface 3)
+   and apps could overwrite layer surfaces while backboardd was still compositing them.
+2. SweetFramebuffer (AppleCLCD::scanFrom()) never marked the currently-scanned VIG0 surface
+   or staged CTL_FLUSH surface as in-use and never checked INTF_1's hardware frame counter
+   (SWEET_INTF_FRAME_COUNT) before allowing the prior front buffer to be reused. The GPU
+   cleared and redrew Frame N+1 (2-triangle fullscreen quads along the screen diagonal) into
+   the exact IOSurface VIG0 was actively scanning out to the 90 Hz panel.
+
+Fixes:
+- SweetSurface.{h,cpp}: Implement real per-client and per-category useCount tracking in
+  traps 0/1 (matching MiniIOSurface.cpp ABI), clean up client counts on release/close, and
+  add sweet_surface_kernel_use() (boot-arg a05s_usecount=0 to disable).
+- SweetFramebuffer.cpp: Hold kernel display useCount on fPendingSurfaces, fStagedScan, and
+  fActiveScan; retire fActiveScan only once SWEET_INTF_FRAME_COUNT advances past CTL_FLUSH
+  so QuartzCore cleanly triple-buffers from the 9-slot scanout pool; implement kSweetFBSwapWait;
+  re-enable sweetfb_imm=1 default when a05s_scanout_sync=1 (default on A05s) for lower latency;
+  export SweetFramebufferWaitScanoutDone() as a hardware-VSync safety guard.
+- RedwoodGPU.cpp: Before submitting a GPU write (MSM_SUBMIT_BO_WRITE) targeting a live
+  scanout-pool surface, call SweetFramebufferWaitScanoutDone() outside gGPULock so even a
+  2-buffer producer can never clear/overwrite the active VIG0 scanout buffer mid-frame.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -44,6 +44,8 @@
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	OSDictionary             *values;       /* IOSurfaceSetValue & co. */
+ 	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
++	uint32_t                  useCount[2];  /* per-category userspace use counts (traps 0/1) */
++	uint32_t                  kernelUse;    /* kernel display scanout use count (SweetFramebuffer.cpp) */
+ 	uint32_t                  drawn;        /* the GPU's last submission naming the pixels (0: none; RedwoodGPU.cpp) */
+ 	uint64_t                  scanoutPhys;  /* contiguous below 4 GiB: the MDP can scan it directly (0: no) */
+ 	int                       scanoutSlot;  /* its slot of the scanout pool, or -1 */
+@@ -90,8 +92,14 @@
+ /* Screen size (logical) whose BGRA surfaces get contiguous memory for direct scanout; 0 = off. */
+ void sweet_scanout_set_geometry(uint32_t width, uint32_t height);
+ 
++/* Kernel display-pipe use count reflected into shared state page useCount (IOSurfaceIsInUse). */
++void sweet_surface_kernel_use(SweetSurface *surface, int delta);
++
+ /* Whether the GPU is done with the surface's pixels, waiting up to that long (RedwoodGPU.cpp). */
+ bool SweetSurfaceDrawn(SweetSurface *surface, uint64_t milliseconds);
+ 
++/* Wait until MDSS VIG0 is no longer scanning out surface while a replacement is staged/pending. */
++void SweetFramebufferWaitScanoutDone(SweetSurface *surface, uint32_t maxMs);
++
+ #endif /* SWEET */
+ #endif /* _SWEET_SURFACE_H */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -39,6 +39,7 @@
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
++#include <pexpert/pexpert.h>
+ #include <sys/proc.h>
+ 
+ extern "C" bool a05s_is_platform(void);
+@@ -360,6 +361,48 @@
+ 	return (struct sweet_surface_shared *)s->state->getBytesNoCopy();
+ }
+ 
++static bool
++sweet_usecount_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t v = 1;
++		(void)PE_parse_boot_argn("a05s_usecount", &v, sizeof(v));
++		enabled = v != 0;
++	}
++	return enabled != 0;
++}
++
++/* Publish userspace + kernel display use counts into the shared state page. Lock held. */
++static void
++sweet_surface_update_usecount_locked(SweetSurface *s)
++{
++	if (s == NULL || s->state == NULL) {
++		return;
++	}
++	uint32_t cat0 = s->useCount[0] + s->kernelUse;
++	sweet_surface_shared(s)->useCount = ((uint64_t)s->useCount[1] << 32) | (uint64_t)cat0;
++	__asm__ volatile ("dmb ishst" ::: "memory");
++}
++
++void
++sweet_surface_kernel_use(SweetSurface *s, int delta)
++{
++	if (s == NULL || delta == 0 || !sweet_usecount_enabled()) {
++		return;
++	}
++	sweet_surface_init_lock();
++	IOLockLock(sweet_surface_lock);
++	if (delta > 0) {
++		s->kernelUse += (uint32_t)delta;
++	} else {
++		uint32_t d = (uint32_t)(-delta);
++		s->kernelUse = s->kernelUse >= d ? s->kernelUse - d : 0;
++	}
++	sweet_surface_update_usecount_locked(s);
++	IOLockUnlock(sweet_surface_lock);
++}
++
+ /* The values changed: a new seed, and how much room a client needs to fetch them. */
+ static void
+ sweet_surface_values_changed(SweetSurface *s)
+@@ -391,6 +434,9 @@
+ 	}
+ 	s->externalBase = 0;
+ 	s->scanoutSlot = -1;
++	s->useCount[0] = 0;
++	s->useCount[1] = 0;
++	s->kernelUse = 0;
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
+ 	if (s->state == NULL) {
+@@ -563,18 +609,46 @@
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      use[2];       /* per-client category 0/1 use counts (dropped on release/close) */
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view (Topaz 0136) */
+ 	bool          released;     /* released: only its state page stays mapped (fZombies, Topaz 0137) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE {
++		use[0] = 0;
++		use[1] = 0;
++		detached = false;
++		released = false;
++		return OSObject::init();
++	}
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
++static void
++sweet_surface_drop_ref_use(SweetSurfaceRef *ref)
++{
++	if (ref->surface == NULL || (ref->use[0] == 0 && ref->use[1] == 0)) {
++		return;
++	}
++	sweet_surface_init_lock();
++	IOLockLock(sweet_surface_lock);
++	for (unsigned c = 0; c < 2; c++) {
++		uint32_t n = ref->use[c];
++		if (n != 0) {
++			ref->use[c] = 0;
++			ref->surface->useCount[c] = ref->surface->useCount[c] >= n ?
++			    ref->surface->useCount[c] - n : 0;
++		}
++	}
++	sweet_surface_update_usecount_locked(ref->surface);
++	IOLockUnlock(sweet_surface_lock);
++}
++
+ void
+ SweetSurfaceRef::free()
+ {
++	sweet_surface_drop_ref_use(this);
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
+@@ -634,7 +708,9 @@
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCountCommon(uint32_t id, uint32_t category, int delta);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
+@@ -1496,10 +1572,54 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++IOSurfaceRootUserClient::useCountCommon(uint32_t id, uint32_t category, int delta)
++{
++	if (!sweet_usecount_enabled()) {
++		return kIOReturnSuccess;
++	}
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = kIOReturnNotFound;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL, false);
++	if (ref == NULL && delta < 0) {
++		ref = findRef(id, NULL, true);
++	}
++	if (ref != NULL && ref->surface != NULL) {
++		SweetSurface *s = ref->surface;
++		sweet_surface_init_lock();
++		IOLockLock(sweet_surface_lock);
++		if (delta > 0) {
++			ref->use[category]++;
++			s->useCount[category]++;
++			sweet_surface_update_usecount_locked(s);
++		} else if (ref->use[category] != 0) {
++			ref->use[category]--;
++			if (s->useCount[category] != 0) {
++				s->useCount[category]--;
++			}
++			sweet_surface_update_usecount_locked(s);
++		}
++		IOLockUnlock(sweet_surface_lock);
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category,
+     void *, void *, void *, void *)
+ {
+-	return kIOReturnSuccess;
++	return useCountCommon((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category,
++    void *, void *, void *, void *)
++{
++	return useCountCommon((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, -1);
+ }
+ 
+ static IOReturn
+@@ -1612,6 +1732,7 @@
+ 		 * the surface: a zombie kept a 13.9 MB screen surface alive, and 256 of
+ 		 * them filled the wired budget until every new frame failed (all4).
+ 		 */
++		sweet_surface_drop_ref_use(ref);
+ 		OSSafeReleaseNULL(ref->data);
+ 		sweet_surface_put(ref->surface);
+ 		OSSafeReleaseNULL(ref->surface);
+@@ -1627,8 +1748,8 @@
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -165,6 +165,7 @@
+ 	IOLock       *fLock;            /* swaps and client list */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
++	uint32_t      fCompletedSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	SweetSurface *fPendingSurfaces[SWEET_FB_LAYERS]; /* retained through presentation */
+@@ -184,6 +185,12 @@
+ 	uint32_t      fBootSrc, fBootStride;
+ 	uint64_t      fScanPhys;      /* what VIG0 fetches now */
+ 	SweetSurface *fScanned[4];    /* surfaces recently handed to VIG0 (kept alive across vsyncs) */
++	SweetSurface *fActiveScan;    /* surface VIG0 is currently fetching from */
++	SweetSurface *fStagedScan;    /* surface staged in VIG0 CTL_FLUSH for next hw vsync */
++	bool          fScanStaged;    /* a CTL_FLUSH flip is pending hardware vsync latch */
++	uint32_t      fStagedFrame;   /* INTF_1 frame counter captured after CTL_FLUSH */
++	bool          fScanSync;      /* hold IOSurface useCount + wait VIG0 latch (a05s_scanout_sync) */
++	uint32_t      fScanWaits;     /* GPU submits delayed waiting for VIG0 latch */
+ 	uint32_t      fDirectFrames, fCopiedFrames;
+ 	IOMemoryMap  *fBlack;           /* a black panel frame in the scanout pool: display off is a flip */
+ 	uint64_t      fBlackPhys;
+@@ -208,8 +215,11 @@
+ 	static void   scaleHelperMain(void *arg, wait_result_t result);
+ 	void          scaleBand(uint32_t worker, uint32_t pairBegin, uint32_t pairEnd);
+ 	bool          scalePresent(const uint8_t *rec, SweetSurface **surfaces);
++	void          retireScanned();
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
++	IOReturn      waitSwap(uint32_t swapID);
++	void          waitScanoutDone(SweetSurface *s, uint32_t maxMs);
+ 	/*
+ 	 * Panel commands over DSI0 (Topaz 0104/0106/0143; DT qcom,mdss_dsi0_ctrl 0x5e94000,
+ 	 * panel k7_38_0c_0a: OLED, DCS brightness, max level 0x7ff, MSB first). Opt-in with
+@@ -236,6 +246,8 @@
+ 	void swap(const uint8_t *rec);
+ 	bool present(const uint8_t *rec, SweetSurface **surfaces);
+ };
++
++static AppleCLCD *sweet_fb_main;
+ 
+ /* Adapted from ios-topaz 0138: avoid QuartzCore's 30-second service wait.
+  * This advertises no Metal plugin and does not provide GPU acceleration. */
+@@ -501,6 +513,10 @@
+ 	uint32_t urgent = a05s_is_platform() ? 1u : 0u;
+ 	(void)PE_parse_boot_argn("a05s_vsync_urgent", &urgent, sizeof(urgent));
+ 	fVsyncUrgent = (urgent != 0);
++	uint32_t scanSync = a05s_is_platform() ? 1u : 0u;
++	(void)PE_parse_boot_argn("a05s_scanout_sync", &scanSync, sizeof(scanSync));
++	fScanSync = (scanSync != 0);
++	sweet_fb_main = this;
+ 	uint32_t lead_us = a05s_is_platform() ? 3500u : 0u;
+ 	(void)PE_parse_boot_argn("a05s_ca_lead_us", &lead_us, sizeof(lead_us));
+ 	if (lead_us > 8000u) {
+@@ -527,8 +543,8 @@
+ 	}
+ 	thread_deallocate(presenterThread);
+ 	setupRate();
+-	IOLog("SWEET FB: vsync mode=%s lead=%u us\n",
+-	    fVsyncCall != NULL ? "urgent-thread-call" : "workloop-timer", lead_us);
++	IOLog("SWEET FB: vsync mode=%s lead=%u us scan_sync=%d\n",
++	    fVsyncCall != NULL ? "urgent-thread-call" : "workloop-timer", lead_us, fScanSync ? 1 : 0);
+ 	fNextVsync = mach_absolute_time();
+ 	armVsync(fVsync);
+ 
+@@ -802,6 +818,7 @@
+ 	uint64_t now = mach_absolute_time();
+ 
+ 	IOLockLock(fLock);
++	retireScanned();
+ 	uint64_t count = ++fVsyncCount;
+ 	/* iOS 16 IOMobileFramebuffer VSync ABI: (timestamp, present_time, vbl_count). */
+ 	uint64_t values[6] = {
+@@ -1066,6 +1083,7 @@
+ 	AbsoluteTime deadline;
+ 	clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+ 	IOLockLock(fLock);
++	retireScanned();
+ 	while (fDirty && !fPowerOff) {
+ 		if (IOLockSleepDeadline(fLock, &fDirty, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fDirty) {
+ 			IOLog("SWEET FB: new swap %u dropped: presenter busy\n", get32(rec, 0x50));
+@@ -1077,6 +1095,9 @@
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
+ 		fPendingSurfaces[i] = sweet_surface_copy(get32(rec, 0x54 + 4 * i));
++		if (fScanSync && fPendingSurfaces[i] != NULL) {
++			sweet_surface_kernel_use(fPendingSurfaces[i], +1);
++		}
+ 	}
+ 	fSwapID = get32(rec, 0x50);
+ 	fDirty = true;
+@@ -1104,13 +1125,14 @@
+ 		fLastSwapAbs = swapNow;
+ 	}
+ 	/*
+-	 * Optional immediate presenter wake on swap (sweetfb_imm=1). Default off so VIG0's
+-	 * vsync-latched scanout buffer cannot be overwritten before hardware latches CTL_FLUSH.
++	 * Immediate presenter wake on direct-scanout swap (sweetfb_imm=0/1). Enabled by default
++	 * when fScanSync protects VIG0's active scanout surface via IOSurface useCount and
++	 * hardware INTF_1 latch tracking, cutting up to one full vsync of display latency.
+ 	 */
+ 	if (fDirect && fFlushTicks == 1 && fScale != 2) {
+ 		static int imm = -1;
+ 		if (imm < 0) {
+-			uint32_t v = 0;
++			uint32_t v = fScanSync ? 1u : 0u;
+ 			(void)PE_parse_boot_argn("sweetfb_imm", &v, sizeof(v));
+ 			imm = v != 0;
+ 		}
+@@ -1141,6 +1163,7 @@
+ 		fPresentReady = false;
+ 		memcpy(rec, fPending, sizeof(rec));
+ 		memcpy(surfaces, fPendingSurfaces, sizeof(surfaces));
++		uint32_t swapID = get32(rec, 0x50);
+ 		bool off = fPowerOff;
+ 		IOLockUnlock(fLock);
+ 		bool shown = off || present(rec, surfaces);
+@@ -1148,11 +1171,18 @@
+ 		if (shown || fPowerOff || ++fMissed >= 10) {
+ 			/* No other swap can replace these pointers while fDirty is set. */
+ 			for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
++				if (fScanSync && fPendingSurfaces[i] != NULL) {
++					sweet_surface_kernel_use(fPendingSurfaces[i], -1);
++				}
+ 				OSSafeReleaseNULL(fPendingSurfaces[i]);
+ 			}
+ 			fDirty = false;
+ 			fPresentReady = false;
+ 			fMissed = 0;
++			if (swapID != 0) {
++				fCompletedSwapID = swapID;
++				IOLockWakeup(fLock, &fCompletedSwapID, false);
++			}
+ 			IOLockWakeup(fLock, &fDirty, false);
+ 		}
+ 		IOLockUnlock(fLock);
+@@ -1488,16 +1518,70 @@
+ 	return true;
+ }
+ 
+-/* With fLock held. VIG0 fetches from pa at the next vsync; s (retained here) stays alive two flips. */
++/* With fLock held. Retire the previous front buffer once INTF_1 advances past CTL_FLUSH. */
++void
++AppleCLCD::retireScanned()
++{
++	if (!fScanStaged) {
++		return;
++	}
++	uint32_t cur = fIntf != NULL ? fIntf[SWEET_INTF_FRAME_COUNT / 4] : (uint32_t)fVsyncCount;
++	if (cur == fStagedFrame) {
++		return;
++	}
++	if (fActiveScan != NULL) {
++		if (fScanSync) {
++			sweet_surface_kernel_use(fActiveScan, -1);
++		}
++		fActiveScan->release();
++	}
++	fActiveScan = fStagedScan;
++	fStagedScan = NULL;
++	fScanStaged = false;
++}
++
++/* With fLock held. VIG0 fetches from pa at the next hw vsync; active & staged surfaces stay in-use. */
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ {
++	retireScanned();
+ 	fVig0[SWEET_SSPP_SRC0_ADDR / 4] = (uint32_t)pa;
+ 	fVig0[SWEET_SSPP_SRC_YSTRIDE0 / 4] = stride;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fCtl0[SWEET_CTL_FLUSH / 4] = SWEET_CTL_FLUSH_VIG0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
++	/* Capture INTF_1 frame counter AFTER CTL_FLUSH so a boundary crossing never retires early. */
++	uint32_t frameAfter = fIntf != NULL ? fIntf[SWEET_INTF_FRAME_COUNT / 4] : (uint32_t)fVsyncCount;
++	if (fScanStaged) {
++		if (frameAfter != fStagedFrame) {
++			/* VSync crossed between retireScanned() and CTL_FLUSH: old staged latched onto VIG0. */
++			if (fActiveScan != NULL) {
++				if (fScanSync) {
++					sweet_surface_kernel_use(fActiveScan, -1);
++				}
++				fActiveScan->release();
++			}
++			fActiveScan = fStagedScan;
++			fStagedScan = NULL;
++		} else if (fStagedScan != NULL) {
++			/* Same hardware frame: overwritten before VSync latch, so VIG0 never read old staged. */
++			if (fScanSync) {
++				sweet_surface_kernel_use(fStagedScan, -1);
++			}
++			fStagedScan->release();
++			fStagedScan = NULL;
++		}
++	}
++	if (s != NULL) {
++		s->retain();
++		if (fScanSync) {
++			sweet_surface_kernel_use(s, +1);
++		}
++	}
++	fStagedScan = s;
++	fStagedFrame = frameAfter;
++	fScanStaged = true;
+ 	if (s != NULL) {
+ 		s->retain();
+ 	}
+@@ -1506,6 +1590,81 @@
+ 	fScanned[2] = fScanned[1];
+ 	fScanned[1] = fScanned[0];
+ 	fScanned[0] = s;
++}
++
++IOReturn
++AppleCLCD::waitSwap(uint32_t swapID)
++{
++	if (swapID == 0) {
++		return kIOReturnSuccess;
++	}
++	AbsoluteTime deadline;
++	clock_interval_to_deadline(200, kMillisecondScale, &deadline);
++	IOLockLock(fLock);
++	while (fDirty && !fPowerOff &&
++	    (int32_t)(fSwapID - swapID) >= 0 &&
++	    (int32_t)(fCompletedSwapID - swapID) < 0) {
++		if (IOLockSleepDeadline(fLock, &fCompletedSwapID, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++void
++AppleCLCD::waitScanoutDone(SweetSurface *s, uint32_t maxMs)
++{
++	if (!fDirect || fScale == 2 || !fScanSync || s == NULL || fIntf == NULL) {
++		return;
++	}
++	uint64_t began = mach_absolute_time(), limit;
++	nanoseconds_to_absolutetime((uint64_t)maxMs * NSEC_PER_MSEC, &limit);
++	bool waited = false;
++	for (;;) {
++		IOLockLock(fLock);
++		retireScanned();
++		bool active = (fActiveScan == s);
++		bool pendingOther = false;
++		if (fDirty) {
++			for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
++				if (fPendingSurfaces[i] != NULL && fPendingSurfaces[i] != s) {
++					pendingOther = true;
++					break;
++				}
++			}
++		}
++		bool replacing = (fScanStaged && fStagedScan != s) || pendingOther;
++		if (!active || !replacing || fPowerOff) {
++			if (waited && (++fScanWaits <= 8 || (fScanWaits % 600) == 0)) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++				IOLog("SWEET FB: GPU write to live surface %u waited %llu.%01llu ms for VIG0 latch (%u total)\n",
++				    s->id, ns / 1000000ull, (ns / 100000ull) % 10ull, fScanWaits);
++			}
++			IOLockUnlock(fLock);
++			return;
++		}
++		if (!fScanStaged && fDirty && !fPresentReady) {
++			fPresentReady = true;
++			IOLockWakeup(fLock, &fPresentReady, true);
++		}
++		IOLockUnlock(fLock);
++		if (mach_absolute_time() - began >= limit) {
++			return;
++		}
++		waited = true;
++		delay_for_interval(250, NSEC_PER_USEC);
++	}
++}
++
++void
++SweetFramebufferWaitScanoutDone(SweetSurface *surface, uint32_t maxMs)
++{
++	AppleCLCD *fb = sweet_fb_main;
++	if (fb != NULL) {
++		fb->waitScanoutDone(surface, maxMs);
++	}
+ }
+ 
+ /*
+@@ -1944,6 +2103,10 @@
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
++		if (args->scalarInputCount >= 1) {
++			ret = fFB->waitSwap((uint32_t)args->scalarInput[0]);
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1138,6 +1138,37 @@
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	/*
++	 * Never clear or render into a scanout-pool surface that MDSS VIG0 is still scanning out
++	 * while a replacement flip is already staged/pending. Done outside gGPULock so presenter()
++	 * can still call SweetSurfaceDrawn() without lock-order inversion.
++	 */
++	{
++		SweetSurface *scanTargets[4];
++		uint32_t nScan = 0;
++		IOLockLock(gGPULock);
++		for (uint32_t i = 0; i < request->nr_bos && nScan < 4; i++) {
++			if ((bos[i].flags & 0x2u /* MSM_SUBMIT_BO_WRITE */) == 0) {
++				continue;
++			}
++			struct gpu_buffer * b = buffer(bos[i].handle);
++			if (b != NULL && b->surface != NULL && b->surface->scanoutPhys != 0) {
++				bool dup = false;
++				for (uint32_t k = 0; k < nScan; k++) {
++					if (scanTargets[k] == b->surface) { dup = true; break; }
++				}
++				if (!dup) {
++					b->surface->retain();
++					scanTargets[nScan++] = b->surface;
++				}
++			}
++		}
++		IOLockUnlock(gGPULock);
++		for (uint32_t k = 0; k < nScan; k++) {
++			SweetFramebufferWaitScanoutDone(scanTargets[k], 20);
++			scanTargets[k]->release();
++		}
++	}
+ 	IOLockLock(gGPULock);
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
