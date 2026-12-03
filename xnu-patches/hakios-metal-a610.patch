@@ -1,41 +1,3 @@
-Adreno 610 (SM6225 / Galaxy A05s, chip_id 0x06010001) port for hakios-metal (v2).
-
-Targets oosexgang/hakios-xnu-kernel common @ 62e09f850f1f713192228cb9031da256033ede93
-(components/metal/plugin/).
-
-Hardware & ABI changes (verified against Mesa 25.0.7 a6xx_gen1_low & RedwoodGPU):
-  1. a6xx.hpp: Adreno 610 chip_id 0x06010001, 1 SP / 1 CCU, 128 KiB GMEM @ 0x00100000,
-     8 KiB per-CCU sysmem color/depth caches, GMEM CCU HALF fraction (0x0fa00001) and
-     sysmem CCU (0x01000001) with GMEM_FAST_CLEAR_DISABLE, 16 VSC pipes, 64-unit
-     instruction cache, 16 KiB CS shared memory, wave_granularity=1, fibers_per_sp=2048,
-     512 px max tile width for 128 KiB GMEM, kHasCpRegWrite=true (CP_REG_WRITE 0x6d &
-     CP_COND_REG_EXEC 0x47), Apple Clang 16 constexpr fui(), and exact A610 magic_regs.
-  2. compute.{hpp,cpp}: disable gen4 LPAC register copies (HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1)
-     and implement Mesa's !supports_double_threadsize compute threadsize quirk (THREAD128 in
-     SP_CS_CTRL_REG0 / HLSQ_CS_CNTL_1, real THREAD64 in HLSQ_FS_CNTL_0).
-  3. compiler.cpp & c_api.cpp: guard fragment IR3_SINGLE_OR_DOUBLE and kernel execution
-     width by a6xx::kSupportsDoubleThreadsize (prevents 128-thread FS waves on A610);
-     export hakios_metal_cb_wait_scheduled() to drain deferred recording.
-  4. command.cpp: use a6xx::kNumSpCores, a6xx::kFibersPerSp, and a6xx::kNumVscPipes
-     instead of hardcoded A635 (2 SP / 4096 fibers / 32 VSC pipes) values.
-  5. render.cpp: emit RB_RENDER_CNTL via CP_REG_WRITE(TRACK_RENDER_CNTL) (with
-     CP_COND_REG_EXEC RENDER_MODE guard in GMEM draw bodies and BINNING bit in binning
-     pass) and PC_MULTIVIEW_CNTL via CP_REG_WRITE(UNK_EVENT_WRITE), pass both through
-     appendDeduped(), add kGmemBase (0x00100000) to GMEM fb-fetch TEX_CONST_4, skip
-     gen4-only RB_UNKNOWN_8A00..8A30, emit CP_WAIT_FOR_ME before indirect draws, guard
-     FS doubleThreadsize, and use kNumVscPipes in gmemBinningTrace.
-  6. texture.cpp: fall back bicubic sampler filter to A6XX_TEX_LINEAR (A610 lacks TP cubic).
-  7. iokit_transport.cpp: open RedwoodGPU first (fallback HakiosGPU).
-  8. fake_gpu.{hpp,cpp}: mirror A610 params/LPAC/GMEM base and handle CP_REG_WRITE +
-     CP_COND_REG_EXEC.
-  9. plugin/HakiosMetalCA.m: default hm_gmem_draws() to 0 (sysmem) on A610's 128 KiB
-     GMEM, drain _sent and call hakios_metal_cb_wait_scheduled() in -waitUntilScheduled
-     so RedwoodGPU stamps SweetSurface::drawn before swap(), support bundle off/clients
-     control files, set CA_USE_CGTEXTUREDATA=0 and supportsExtendedXR10Formats=NO for
-     iOS 16.7.16 (20H392), gate iOS 16.5/26 edr_scale stand-in on ca-share metallib,
-     and wrap optional M2V hooks in #ifdef HAKIOS_METAL_WITH_M2V.
- 10. tools/probe.cpp: Apple Clang 16 -Wall -Wextra -Werror fixes.
-
 diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
 --- a/include/hakios-metal/a6xx.hpp
 +++ b/include/hakios-metal/a6xx.hpp
@@ -97,7 +59,7 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  
  // --- the draw's enums ----------------------------------------------------------------------------------------------------
  
-@@ -1390,31 +1405,32 @@
+@@ -1390,31 +1405,33 @@
  
  // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
  // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
@@ -150,12 +112,13 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
 +inline constexpr uint32_t kGmemBase = 0x00100000u;                // not-in-headers: SM6225 A610 GMEM_BASE (0x100000, TP framebuffer fetch base)
 +inline constexpr uint32_t kGmemCcuColorCacheFraction = 2;         // not-in-headers: freedreno_devices.py a6xx_gen1_low CCUColorCacheFraction.HALF (1 << 1)
 +inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;     // not-in-headers: freedreno_devices.py A610 tile_align_w/h
++inline constexpr uint32_t kGmemBaseAlign = 8u * kTileAlignW * kTileAlignH; // not-in-headers: Mesa 25.0.7 tu_pass.cc gmem_align (4 KiB on A610)
 +inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;      // not-in-headers: freedreno_devices.py A610 gmem_align_w/h (event blit granule)
 +inline constexpr uint32_t kTileMaxW = 512, kTileMaxH = 1008;      // not-in-headers: 512 px cap keeps 128 KiB GMEM tiles well-proportioned on 1-3 MRTs
  // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
  // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
  inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
-@@ -3981,30 +3997,8 @@
+@@ -3981,30 +3998,8 @@
  // by 2^23 (exact: a float has 24 significant bits). A finite value round-trips exactly (tests/a6xx_test.cpp holds it
  // to memcpy); NaN gives the quiet NaN, an infinity 0x7f800000 with its sign.
  constexpr uint32_t fui(float f) {
@@ -188,7 +151,7 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  }
  
  // GRAS_CL_VPORT[0]'s six words for a Metal viewport, as turnip's tu6_emit_viewport computes them (tu_pipeline.cc:
-@@ -4080,7 +4074,9 @@
+@@ -4080,7 +4075,9 @@
  // ...for a sysmem pass: no bins, RENDERING_PASS, BUFFERS_IN_SYSMEM; fd6 and r3d stop there (0x00c00000), turnip adds
  // EARLY_Z_OR_EARLY_LRZ_LATE_Z on a chip with lrz feedback (0x03c00000): render::Options::binControlLrzFeedback
  constexpr uint32_t binControlSysmem(bool lrzFeedback) {
@@ -199,7 +162,7 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  }
  
  // ...for a GMEM tile: the bin's size, BUFFERS_IN_GMEM; with lrz feedback turnip's EARLY_LRZ_LATE_Z (no binning pass
-@@ -4093,16 +4089,21 @@
+@@ -4093,16 +4090,21 @@
  // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
  // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
  constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
@@ -225,6 +188,71 @@ diff --git a/include/hakios-metal/a6xx.hpp b/include/hakios-metal/a6xx.hpp
  inline constexpr uint32_t REG_A6XX_VSC_BIN_SIZE = 0x0c02;                                    // a6xx.xml.h:4147  WIDTH >> 5 at 0, HEIGHT >> 4 at 8
  inline constexpr uint32_t REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS = 0x0c03;                      // a6xx.xml.h:4164  64-bit: each pipe's draw-stream size written back
  inline constexpr uint32_t REG_A6XX_VSC_BIN_COUNT = 0x0c06;                                   // a6xx.xml.h:4167  NX at 1, NY at 11
+diff --git a/include/hakios-metal/command.hpp b/include/hakios-metal/command.hpp
+--- a/include/hakios-metal/command.hpp
++++ b/include/hakios-metal/command.hpp
+@@ -195,6 +195,8 @@
+     }
+     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
+     void setGmemBinning(bool on) { gmemBinning_ = on; }
++    // revert fast Turnip-style non-polling barriers and per-CB/per-draw state skipping (boot-arg metal_strict_sync=1)
++    void setStrictSync(bool on) { strictSync_ = on; }
+     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
+     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
+     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
+@@ -227,6 +229,9 @@
+     uint32_t gmemOff_ = 0;
+     uint32_t gmemMinDraws_ = 0;
+     bool gmemBinning_ = false;
++    bool strictSync_ = false;
++    bool hwInited_ = false;
++    uint8_t ccuMode_ = 0;   // 0=unknown, 1=sysmem, 2=sysmem+concurrentResolve
+     bool nullFsTextures_ = false;
+     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
+     std::string gmemWhy_;
+@@ -323,7 +328,31 @@
+         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
+         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
+         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
++        bool forgot = false;        // last appendDeduped hit an opaque packet and cleared register shadow
++        bool wroteStorage = false;  // a draw in this pass writes SSBOs or storage images (needs UCHE CACHE_FLUSH_TS)
++        bool multiviewEmitted = false;
++        bool hasRenderCntl = false;
++        uint32_t lastRenderCntl = 0;
++        uint64_t lastVsProgram = 0, lastFsProgram = 0;
++        uint64_t lastVsPvt = 0, lastFsPvt = 0;
++        const uint32_t* lastVsImmPtr = nullptr;
++        const uint32_t* lastFsImmPtr = nullptr;
++        uint32_t lastVsInstrLen = 0, lastFsInstrLen = 0;
++        uint32_t lastVsConstLen = 0, lastFsConstLen = 0;
++        uint32_t lastVsImmCount = 0, lastFsImmCount = 0;
++        uint32_t lastVsImmOff = 0, lastFsImmOff = 0;
++        uint32_t lastVsNumSamp = 0, lastFsNumSamp = 0;
++        uint32_t lastVsNumSsbos = 0, lastFsNumSsbos = 0;
++        uint32_t lastIboCount = 0;
+     };
++    struct LinkCacheEntry {
++        uint64_t vsProgram = 0, fsProgram = 0;
++        uint32_t vsOutputs = 0, fsInputs = 0, fsTotalIn = 0;
++        Linkage link{};
++    };
++    static constexpr size_t kLinkCacheSize = 16;
++    LinkCacheEntry linkCache_[kLinkCacheSize] = {};
++    size_t linkCacheNext_ = 0;
+     void closePass();
+     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
+     // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
+@@ -431,8 +460,8 @@
+     std::shared_ptr<Buffer> takeSlab(uint64_t bytes, std::string* why);
+     void giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs);
+     // ...and any other buffer a command buffer makes for itself (a large piece, its counter stamps): BYTES rounded up to
+-    // a power of two from 4 KB, zeroed; given back the same way, 32 MB of them kept at most
+-    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why);
++    // a power of two from 4 KB, zeroed unless ZERO is false; given back the same way, 32 MB of them kept at most
++    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why, bool zero = true);
+     void giveBuffer(std::shared_ptr<Buffer> b);
+     // whether GMEM passes may still be binned: no pass's visibility streams have overrun their pitch (render::kVscOverflowAt,
+     // read by checkVsc once a buffer with a binned pass has completed)
 diff --git a/include/hakios-metal/compute.hpp b/include/hakios-metal/compute.hpp
 --- a/include/hakios-metal/compute.hpp
 +++ b/include/hakios-metal/compute.hpp
@@ -259,14 +287,357 @@ diff --git a/include/hakios-metal/fake_gpu.hpp b/include/hakios-metal/fake_gpu.h
 diff --git a/include/hakios-metal/hakios_metal.h b/include/hakios-metal/hakios_metal.h
 --- a/include/hakios-metal/hakios_metal.h
 +++ b/include/hakios-metal/hakios_metal.h
-@@ -574,6 +574,7 @@
+@@ -518,6 +518,8 @@
+ void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb *cb, unsigned draws);
+ /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
+ void hakios_metal_cb_set_gmem_binning(hakios_metal_cb *cb, int on);
++/* revert fast non-polling barriers and per-CB/per-draw state skipping (boot-arg metal_strict_sync=1) */
++void hakios_metal_cb_set_strict_sync(hakios_metal_cb *cb, int on);
+ /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
+ void hakios_metal_cb_set_null_fs_textures(hakios_metal_cb *cb, int on);
+ /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
+@@ -574,6 +576,10 @@
  void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
  /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
  void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
++/* Same as hakios_metal_cb_commit, plus SCHEDULED(CB, CONTEXT) runs strictly after kernel submission (including under metal_defer=1) */
++void hakios_metal_cb_commit_scheduled(hakios_metal_cb *cb, void (*scheduled)(hakios_metal_cb *cb, void *context),
++    void (*completed)(hakios_metal_cb *cb, void *context), void *context);
 +void hakios_metal_cb_wait_scheduled(hakios_metal_cb *cb);
  void hakios_metal_cb_wait(hakios_metal_cb *cb);
  enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
  /* why it ended in HAKIOS_METAL_ERROR, or "" */
+diff --git a/include/hakios-metal/render.hpp b/include/hakios-metal/render.hpp
+--- a/include/hakios-metal/render.hpp
++++ b/include/hakios-metal/render.hpp
+@@ -486,6 +486,8 @@
+     bool gmemLoad = true;        // each tile's load from memory (off: the fake's twin, whose stores then show GMEM's own contents)
+     uint8_t rotate2d = 0;        // encodeBlit's RB_2D_BLIT_CNTL.ROTATE (a6xx_rotation: 0, 90, 180, 270, hflip, vflip as 0..5);
+                                  // a quarter turn takes a destination rectangle of the source's sides swapped
++    bool fastSync = false;       // Turnip-style non-polling barriers (PC_CCU_FLUSH_COLOR_TS + CACHE_INVALIDATE + WFI without
++                                 // CP_WAIT_REG_MEM DRAM spins, batched clears, skip redundant post-blit/post-GMEM tail)
+ };
+ // A draw joins the open pass only with options equal to the pass's, compared as bytes (CommandBuffer::draw): with a
+ // member wider than a byte the struct had padding, which a stack-made Options leaves as garbage, and draws that should
+@@ -528,6 +530,8 @@
+ // (gmemPlan picks the width; a fetch's descriptor holds it), as tall as every attachment's room holds. A pass whose draws touch a corner of the screen is drawn in the
+ // tiles over that corner, and loads and stores no more. False when no bin fits (the plan unchanged).
+ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]);
++// whether PLAN's tile grid fits A6xx VSC binning (<= kNumVscPipes pipes and <= 32 bins per pipe for CP_SET_BIN_DATA5_0)
++bool gmemCanBin(const GmemPlan& plan);
+ // PLAN's GMEM given to the attachments in TOUCHED alone (a mask: the draws write or read them, or the tiles clear them):
+ // each takes the shares of the untouched ones after it up to the next touched one's base, and an untouched one has no
+ // bin (bpp 0), so gmemTiles fits taller bins. The bases stay where the draws were encoded with them. False when it
+@@ -592,13 +596,23 @@
+ // (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead)
+ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
+                  const Options& options = Options{}, uint32_t skipClears = 0);
++// Per-draw optimization hints passed by CommandBuffer::draw() inside an open pass: avoids redundant HLSQ state
++// invalidations, ST6_SHADER instruction/immediate reloads, A610 CP_REG_WRITE(PC_MULTIVIEW_CNTL), and render::link()
++// recomputation when consecutive draws reuse the same stage programs.
++struct DrawHint {
++    bool skipMultiview = false;
++    bool skipVsPreload = false;
++    bool skipFsPreload = false;
++    uint8_t hlsqInvMask = 0x3fu;   // bit0=VS, bit1=HS, bit2=DS, bit3=GS, bit4=FS, bit5=GFX_IBO
++    const Linkage* cachedLink = nullptr;
++};
+ // (GMEM: the pass's plan when it is drawn in tiles -- the attachments' bins in RB_MRT's BASE_GMEM, a framebuffer fetch
+ // reading its bin in GMEM; nullptr in sysmem. AFTER_FETCH: the draw before it in the pass read its attachments too, so
+ // in raster order a fetch needs no barrier)
+ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw,
+                   const Bindings& vsBindings, const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram,
+                   uint64_t table, uint8_t* tableCpu, std::string* why, const Options& options = Options{}, const GmemPlan* gmem = nullptr,
+-                  bool afterFetch = false);
++                  bool afterFetch = false, const DrawHint* hint = nullptr);
+ void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& options = Options{});
+ 
+ // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
+diff --git a/plugin/HakiosMetalCA.m b/plugin/HakiosMetalCA.m
+--- a/plugin/HakiosMetalCA.m
++++ b/plugin/HakiosMetalCA.m
+@@ -612,6 +612,7 @@
+ #define HM_CACHE_SEED "/hakios/share/hakios-metal-cache"     /* the same, baked into the image (read-only) */
+ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
+ static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
++static BOOL hm_strict_sync(void);                     /* metal_strict_sync=1: revert fast non-polling barriers/dedup */
+ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
+ - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
+ - (void)hakiosRefreshShadow;
+@@ -1327,6 +1328,7 @@
+ 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
+ 	NSError *_error;
+ 	BOOL _committed;
++	BOOL _scheduledDelivered;                /* (under @synchronized) hakiosDeliverScheduled has run after kernel submit */
+ 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
+ 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
+ 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
+@@ -1705,7 +1707,7 @@
+ 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil, *label = nil, *chosen = nil;
+ 	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *variant = nil;
+ 
+-	if (name != nil && [name hasPrefix:@"edr_scale_"]) {
++	if (name != nil && [name hasPrefix:@"edr_scale_"] && access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0) {
+ 		/* the stand-in at compile time too: the window server gets edr_scale by a road the library hooks do not see,
+ 		 * and the later CoreAnimation's reads buffers iOS 16.5's never binds (see hm_stand_ins) */
+ 		static NSData *copies[2];
+@@ -1780,6 +1782,7 @@
+ 	return variant != nil ? variant : own;
+ }
+ 
++#ifdef HAKIOS_METAL_WITH_M2V
+ /* The same choice for UniXNU's Metal on Vulkan (metal_m2v=1), whose functions are its own objects: by the function's name,
+  * its label and the pipeline's (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()). */
+ static const void *
+@@ -1823,6 +1826,7 @@
+ 	*length = [variant length];
+ 	return [variant bytes];         /* (the dictionary keeps it for good) */
+ }
++#endif
+ 
+ static void
+ hm_dump_function(const char *label, id function, const char *key, const hakios_metal_constant *constants, unsigned count)
+@@ -2024,8 +2028,10 @@
+ static NSString *
+ hm_stand_in(NSString *name, BOOL found)
+ {
++	const BOOL hasSharedCA = access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0;
+ 	for (size_t i = 0; name != nil && i < sizeof(hm_stand_ins) / sizeof(hm_stand_ins[0]); i++) {
+-		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || hm_stand_ins[i][2][0] != 0)) {
++		const BOOL force = hm_stand_ins[i][2][0] != 0 && hasSharedCA;
++		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || force)) {
+ 			return [NSString stringWithUTF8String:hm_stand_ins[i][1]];
+ 		}
+ 	}
+@@ -2218,6 +2224,7 @@
+ 	});
+ }
+ 
++#ifdef HAKIOS_METAL_WITH_M2V
+ /* UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h), there when the bundle is linked with it (M2V=1) */
+ extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
+ 				   void (*missing)(const char *, const char *)) __attribute__((weak_import));
+@@ -2234,6 +2241,7 @@
+ {
+ 	hm_print("metal2vulkan: no -[%s %s]\n", class, selector);
+ }
++#endif
+ 
+ /*
+  * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
+@@ -2270,7 +2278,35 @@
+ 	if (name == NULL) {
+ 		return false;
+ 	}
+-	if (strcmp(name, "backboardd") == 0) {
++	/* Kill switch inside the bundle (reachable even by sandboxed apps): if present, hand out no device. */
++	if (access("/System/Library/Extensions/HakiosMetal.bundle/off", F_OK) == 0) {
++		return false;
++	}
++	/* Optional clients whitelist file inside the bundle (whitespace/comma-separated: NAME, *, or -NAME). */
++	{
++		FILE *cf = fopen("/System/Library/Extensions/HakiosMetal.bundle/clients", "r");
++		if (cf != NULL) {
++			char buf[1024] = "";
++			size_t n = fread(buf, 1, sizeof(buf) - 1, cf);
++			buf[n] = '\0';
++			fclose(cf);
++			bool matched = false, denied = false;
++			for (char *p = buf; *p != '\0'; ) {
++				while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
++				if (*p == '\0') break;
++				char *start = p;
++				while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') p++;
++				char saved = *p;
++				*p = '\0';
++				if (start[0] == '-' && strcmp(start + 1, name) == 0) denied = true;
++				else if (strcmp(start, "*") == 0 || strcmp(start, name) == 0) matched = true;
++				*p = saved;
++			}
++			if (denied) return false;
++			if (matched) return true;
++		}
++	}
++	if (strcmp(name, "backboardd") == 0 || strcmp(name, "hakios-metal-probe") == 0) {
+ 		return true;
+ 	}
+ 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+@@ -2344,6 +2380,7 @@
+ 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+ 		}
+ 	}
++#ifdef HAKIOS_METAL_WITH_M2V
+ 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
+ 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
+ 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")) {
+@@ -2499,6 +2536,7 @@
+ 		native_bridge_metal_first_problem(problem, sizeof(problem));
+ 		hm_print("no metal2vulkan device (%s): hakios-metal's instead\n", problem);
+ 	}
++#endif
+ 	hm_library_stand_ins();
+ 	ca_prof_start();
+ 	/* (hakios) the window server's compiled stages kept on disk (hakios-metal: compileStage's cache), so that a
+@@ -2534,6 +2572,9 @@
+ 		}
+ 	}
+ 	setenv("HAKIOS_METAL_LISTING", "0", 0);
++	/* iOS 16.7.16 (20H392): stop QuartzCore uploading Apple-GPU-tiled CGImageTextureData directly. */
++	setenv("CA_USE_CGTEXTUREDATA", "0", 0);
++	setenv("CI_USE_MTL_DAG_FOR_CIKL_SRC", "0", 0);
+ 	hm_ensure_spi([self class]);
+ 	hm_functions_encode_from_metadata();
+ 	self = [super init];
+@@ -2613,6 +2654,7 @@
+  * it set rotation 3 over the display surface with NO answered here as well -- so the answer is the truth for whoever
+  * does ask, not what keeps backboardd going. */
+ - (BOOL)supportsRenderTargetTextureRotation { return NO; }
++- (BOOL)supportsExtendedXR10Formats { return NO; }
+ 
+ /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
+  * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
+@@ -5760,6 +5802,7 @@
+ 		hakios_metal_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
+ 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
+ 		hakios_metal_cb_set_gmem_binning(_cb, hm_binning_on());
++		hakios_metal_cb_set_strict_sync(_cb, hm_strict_sync());
+ 		hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
+ 		hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
+ 		hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
+@@ -6318,6 +6361,20 @@
+ 	return on != 0 && (hm_gmem_off() & 16) == 0;
+ }
+ 
++static BOOL
++hm_strict_sync(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		char args[1024] = {0};
++		size_t size = sizeof(args) - 1;
++
++		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_strict_sync=1") != NULL;
++	}
++	return on != 0;
++}
++
+ /* metal_fps=draws: each draw of a sysmem pass timed alone, by program (only sysmem passes are: without metal_gmem=1) */
+ static BOOL
+ hm_fps_draws(void)
+@@ -6403,7 +6460,9 @@
+ 		size_t size = sizeof(args) - 1;
+ 		const char *at;
+ 
+-		draws = 56;
++		/* A610 has 128 KiB GMEM (vs 512 KiB on A635): @3x multi-MRT passes split into 100-450+ tiles without binning,
++		 * which can exceed RedwoodGPU's 1000 ms freeBuffer timeout. Default to sysmem (0); override via metal_gmem_draws=N. */
++		draws = 0;
+ 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_gmem_draws=")) != NULL) {
+ 			draws = atoi(at + strlen("metal_gmem_draws="));
+ 		}
+@@ -7034,6 +7093,18 @@
+ }
+ 
+ static void
++hm_scheduled(hakios_metal_cb *cb, void *context)
++{
++	(void)cb;
++	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
++
++	@autoreleasepool {
++		[self hakiosDeliverScheduled];
++	}
++	[self release];
++}
++
++static void
+ hm_completed(hakios_metal_cb *cb, void *context)
+ {
+ 	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
+@@ -7084,7 +7155,8 @@
+ 	for (HakiosMetalTexture *t in _turned) {
+ 		[t hakiosTurnInto:_cb];
+ 	}
+-	[self retain];
++	[self retain];   /* for hm_completed */
++	[self retain];   /* for hm_scheduled */
+ 	for (NSArray *w in _waits) {
+ 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
+ 	}
+@@ -7100,9 +7172,8 @@
+ 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+ 			}
+ 			[waits release];
+-			hakios_metal_cb_commit(_cb, hm_completed, self);
++			hakios_metal_cb_commit_scheduled(_cb, hm_scheduled, hm_completed, self);
+ 			dispatch_semaphore_signal(_sent);
+-			[self hakiosDeliverScheduled];
+ 			[self release];
+ 		}];
+ 		return;
+@@ -7110,10 +7181,9 @@
+ 	{
+ 		const double began = hm_now();
+ 
+-		hakios_metal_cb_commit(_cb, hm_completed, self);
++		hakios_metal_cb_commit_scheduled(_cb, hm_scheduled, hm_completed, self);
+ 		hm_fps_commit(hm_now() - began);
+ 	}
+-	[self hakiosDeliverScheduled];
+ }
+ 
+ /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
+@@ -7131,8 +7201,14 @@
+ 	if (!_committed) {
+ 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
+ 			"this plug-in returns\n");
+-	}
+-	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
++		return;
++	}
++	if (_sent != NULL) {
++		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
++		dispatch_semaphore_signal(_sent);
++	}
++	/* Ensure deferred recording has actually called kMsmGemSubmit so RedwoodGPU stamps surface->drawn before swap(). */
++	hakios_metal_cb_wait_scheduled(_cb);
+ }
+ 
+ - (void)waitUntilCompleted
+@@ -7170,9 +7246,13 @@
+ 
+ - (void)hakiosDeliverScheduled
+ {
+-	NSArray *scheduled;
++	NSArray *scheduled = nil;
+ 
+ 	@synchronized (self) {
++		if (_scheduledDelivered) {
++			return;
++		}
++		_scheduledDelivered = YES;
+ 		scheduled = _scheduled;
+ 		_scheduled = nil;
+ 	}
+@@ -7186,6 +7266,8 @@
+ {
+ 	NSArray *completed;
+ 
++	/* Metal guarantees scheduled handlers run before completed handlers (and by now the GPU has already run it). */
++	[self hakiosDeliverScheduled];
+ 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
+ 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
+ 	for (NSArray *sg in _signals) {
+@@ -7283,7 +7365,7 @@
+ 	}
+ 	hm_note_handler("scheduled", handler);
+ 	@synchronized (self) {
+-		if (!_committed) {
++		if (!_scheduledDelivered) {
+ 			if (_scheduled == nil) {
+ 				_scheduled = [[NSMutableArray alloc] init];
+ 			}
 diff --git a/src/c_api.cpp b/src/c_api.cpp
 --- a/src/c_api.cpp
 +++ b/src/c_api.cpp
@@ -279,17 +650,49 @@ diff --git a/src/c_api.cpp b/src/c_api.cpp
  unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
  
  hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
-@@ -1720,6 +1720,10 @@
-     cb->cb->commit();
- }
- 
-+void hakios_metal_cb_wait_scheduled(hakios_metal_cb* cb) {
-+    syncOne(cb);
+@@ -957,6 +957,11 @@
+ void hakios_metal_cb_set_gmem_binning(hakios_metal_cb* cb, int on) {
+     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemBinning(on != 0); });
+     cb->cb->setGmemBinning(on != 0);
 +}
 +
++void hakios_metal_cb_set_strict_sync(hakios_metal_cb* cb, int on) {
++    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setStrictSync(on != 0); });
++    cb->cb->setStrictSync(on != 0);
+ }
+ 
+ void hakios_metal_cb_set_null_fs_textures(hakios_metal_cb* cb, int on) {
+@@ -1713,11 +1718,27 @@
+ }
+ 
+ void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
+-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
+-    if (callback != nullptr) {
+-        cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
++    hakios_metal_cb_commit_scheduled(cb, nullptr, callback, context);
++}
++
++void hakios_metal_cb_commit_scheduled(hakios_metal_cb* cb, void (*scheduled)(hakios_metal_cb*, void*),
++                                      void (*completed)(hakios_metal_cb*, void*), void* context) {
++    if (deferring(cb)) {
++        return cb->deferrer->post(cb->pending, [cb, scheduled, completed, context] {
++            hakios_metal_cb_commit_scheduled(cb, scheduled, completed, context);
++        });
++    }
++    if (completed != nullptr) {
++        cb->cb->addCompletedHandler([cb, completed, context](CommandBuffer&) { completed(cb, context); });
+     }
+     cb->cb->commit();
++    if (scheduled != nullptr) {
++        scheduled(cb, context);
++    }
++}
++
++void hakios_metal_cb_wait_scheduled(hakios_metal_cb* cb) {
++    syncOne(cb);
+ }
+ 
  void hakios_metal_cb_wait(hakios_metal_cb* cb) {
-     syncOne(cb);
-     cb->cb->waitUntilCompleted();
 diff --git a/src/command.cpp b/src/command.cpp
 --- a/src/command.cpp
 +++ b/src/command.cpp
@@ -300,6 +703,42 @@ diff --git a/src/command.cpp b/src/command.cpp
  
  #include <algorithm>
  #include <atomic>
+@@ -86,7 +87,7 @@
+     }
+     if (bytes > kSlabBytes / 4) {
+         // (a piece this large in a slab would leave most of the slab unused when the next one did not fit)
+-        out->buffer = queue_.takeBuffer(bytes, why);
++        out->buffer = queue_.takeBuffer(bytes, why, false);
+         out->offset = 0;
+         if (out->buffer != nullptr) slabs_.push_back(out->buffer);
+     } else {
+@@ -141,7 +142,7 @@
+ }
+ }  // namespace
+ 
+-std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* why) {
++std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* why, bool zero) {
+     const uint64_t size = sizeClass(bytes);
+     std::shared_ptr<Buffer> b;
+     {
+@@ -155,7 +156,7 @@
+     }
+     if (b == nullptr) return newBuffer(gpu_, size, why);
+     gBuffersReused++;
+-    memset(b->contents(), 0, size);   // (as a new one comes from the kernel)
++    if (zero) memset(b->contents(), 0, size);   // (as a new one comes from the kernel)
+     return b;
+ }
+ 
+@@ -168,7 +169,7 @@
+     freeBuffers_[b->length()].push_back(std::move(b));
+ }
+ 
+-std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) { return takeBuffer(bytes, why); }
++std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why) { return takeBuffer(bytes, why, false); }
+ 
+ size_t CommandQueue::quarantinedCount() {
+     std::lock_guard<std::mutex> g(lock_);
 @@ -364,7 +365,7 @@
  void CommandQueue::checkVsc() {
      std::lock_guard<std::mutex> g(lock_);
@@ -309,7 +748,24 @@ diff --git a/src/command.cpp b/src/command.cpp
      if (word != 0) vscOverflowed_ = true;
  }
  
-@@ -695,9 +696,9 @@
+@@ -581,8 +582,15 @@
+             return fail(std::string("no memory for the copy's table: ") + why);
+         }
+         pm4::Stream added;
+-        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents());
++        render::Options copyOpts;
++        copyOpts.batchStart = !hwInited_;
++        copyOpts.ccuCntl = ccuMode_ != 1;
++        copyOpts.fastSync = !strictSync_;
++        copyOpts.tailCacheFlush = strictSync_;
++        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents(), copyOpts);
+         appendStream(stream_, added);
++        hwInited_ = true;
++        ccuMode_ = 1;
+         use(from, false);
+         use(to, true);
+         return true;
+@@ -695,9 +703,9 @@
  }
  
  namespace {
@@ -322,168 +778,6 @@ diff --git a/src/command.cpp b/src/command.cpp
  }  // namespace
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
-diff --git a/src/compute.cpp b/src/compute.cpp
---- a/src/compute.cpp
-+++ b/src/compute.cpp
-@@ -184,8 +184,11 @@
-     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
-         return refuse(why, std::string(k.name) + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
-     }
--    a6xx_threadsize threadsize = k.doubleThreadsize ? THREAD128 : THREAD64;
--    uint32_t subgroup = k.doubleThreadsize ? 2 * kThreadsizeBase : kThreadsizeBase;
-+    // Mesa 25.0.7 fd6_program.cc:174 & fd6_compute.cc:97-116 (a6xx_gen1_low !supports_double_threadsize):
-+    // SP_CS_CTRL_REG0 & HLSQ_CS_CNTL_1 take THREAD128 while HLSQ_FS_CNTL_0 carries the real threadsize (THREAD64).
-+    a6xx_threadsize threadsize = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? THREAD128 : THREAD64;
-+    a6xx_threadsize csThreadsize = kSupportsDoubleThreadsize ? threadsize : THREAD128;
-+    uint32_t subgroup = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? 2 * kThreadsizeBase : kThreadsizeBase;
- 
-     // --- the buffers: one descriptor per IBO slot, sized as the kernel declared or as the buffer is ---
-     uint32_t nibo = std::max(k.numBufs, k.numIbos);
-@@ -454,7 +457,7 @@
-         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
-     }
-     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
--        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
-+        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, csThreadsize, k.mergedRegs, k.earlyPreamble));
-     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
-     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
-     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
-@@ -463,8 +466,11 @@
-         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
-     }
-     {
--        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
-+        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(csThreadsize)};
-         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
-+        if (!kSupportsDoubleThreadsize) {
-+            reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(threadsize));
-+        }
-         if (o.hlsqCopies) {
-             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
-         }
-diff --git a/src/render.cpp b/src/render.cpp
---- a/src/render.cpp
-+++ b/src/render.cpp
-@@ -683,7 +683,7 @@
-                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
-                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
-                 d.dword[3] = 0;
--                d.dword[4] = gmem->base[kt.fbTarget - 1u];
-+                d.dword[4] = kGmemBase + gmem->base[kt.fbTarget - 1u];
-                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
-                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
-             }
-@@ -1598,7 +1598,7 @@
-     for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
-         if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
-     }
--    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
-+    const a6xx_threadsize fsThreads = (kSupportsDoubleThreadsize && fs.k.doubleThreadsize) ? THREAD128 : THREAD64;
-     const uint32_t* ij = fs.ijRegid;
- 
-     if (whole) {
-@@ -1719,7 +1719,19 @@
-     if (o.renderCntl) {
-         uint32_t flagMrts = 0;
-         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
--        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
-+        const uint32_t rc = o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts);
-+        if (kHasCpRegWrite) {
-+            // Mesa 25.0.7 tu6_emit_render_cntl / fd6_emit_render_cntl (a6xx_base.has_cp_reg_write):
-+            // A610 requires CP_REG_WRITE(TRACK_RENDER_CNTL) so SQE inserts WFI on binning/bypass transitions.
-+            if (gmem != nullptr) {
-+                const uint32_t cond[2] = {CP_COND_REG_EXEC_0_MODE_RENDER_MODE | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM, 4u};
-+                stream.packet(CP_COND_REG_EXEC, cond, 2);
-+            }
-+            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rc};
-+            stream.packet(CP_REG_WRITE, rw, 3);
-+        } else {
-+            reg(stream, REG_A6XX_RB_RENDER_CNTL, rc);
-+        }
-     }
-     // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
-     // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
-@@ -1863,7 +1875,13 @@
-     // each used fetch by Metal buffer index (BASE, SIZE to the bound end, STRIDE); the 32 fetch sizes were zeroed at the
-     // batch start, so an unused fetch reads nothing (fd6_emit.cc:1056-1059).
-     if (o.vfd) {
--        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
-+        if (kHasCpRegWrite) {
-+            // Mesa 25.0.7 tu_shader.cc:1919-1926 (has_cp_reg_write): emits extra 0x3f event when multiview is disabled.
-+            const uint32_t rw[3] = {UNK_EVENT_WRITE, REG_A6XX_PC_MULTIVIEW_CNTL, 0u};
-+            stream.packet(CP_REG_WRITE, rw, 3);
-+        } else {
-+            reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
-+        }
-         reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
-         regs(stream, REG_A6XX_VFD_CONTROL_0,
-              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
-@@ -2004,10 +2022,12 @@
-         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
-         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
-         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
--        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
--        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
--        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
--        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
-+        if (kHasLegacyPipelineShadingRate) {
-+            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
-+            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
-+            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
-+            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
-+        }
-         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
-         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
-         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
-@@ -2110,6 +2130,7 @@
-         event(stream, ZPASS_DONE);
-     }
-     if (indirect) {
-+        if (kIndirectDrawWfmQuirk) stream.waitForMe();
-         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
-         // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
-         const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
-@@ -2464,6 +2485,10 @@
-         reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binning);
-         reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
-         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
-+        if (kHasCpRegWrite) {
-+            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_BINNING};
-+            stream.packet(CP_REG_WRITE, rw, 3);
-+        }
-         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
-         reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
-         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
-@@ -2513,7 +2538,7 @@
-         // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
-         for (uint32_t k = 0; o.gmemBinningTrace && k < 3; k++) {
-             const uint64_t at = drawSizes + kVscTraceAt + 0x80 * (k + 1);
--            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | 32u << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
-+            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | kNumVscPipes << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
-             stream.packet(CP_REG_TO_MEM, w, 3);
-         }
-     }
-@@ -2852,7 +2877,7 @@
-             switch (h.opcode) {
-             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
-             case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
--            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
-+            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM: case CP_REG_WRITE: case CP_COND_REG_EXEC:
-             case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
-                 break;
-             default:
-diff --git a/src/texture.cpp b/src/texture.cpp
---- a/src/texture.cpp
-+++ b/src/texture.cpp
-@@ -1334,7 +1334,7 @@
-     }
-     // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
-     // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
--    auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
-+    auto filter = [](uint32_t m) { return m == 2 ? (a6xx::kHasTexFilterCubic ? A6XX_TEX_CUBIC : A6XX_TEX_LINEAR) : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
-     f.min = filter(d.minFilter);
-     f.mag = filter(d.magFilter);
-     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
 diff --git a/src/compiler.cpp b/src/compiler.cpp
 --- a/src/compiler.cpp
 +++ b/src/compiler.cpp
@@ -523,6 +817,54 @@ diff --git a/src/compiler.cpp b/src/compiler.cpp
          return nullptr;
      }
      const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
+diff --git a/src/compute.cpp b/src/compute.cpp
+--- a/src/compute.cpp
++++ b/src/compute.cpp
+@@ -184,8 +184,11 @@
+     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
+         return refuse(why, std::string(k.name) + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
+     }
+-    a6xx_threadsize threadsize = k.doubleThreadsize ? THREAD128 : THREAD64;
+-    uint32_t subgroup = k.doubleThreadsize ? 2 * kThreadsizeBase : kThreadsizeBase;
++    // Mesa 25.0.7 fd6_program.cc:174 & fd6_compute.cc:97-116 (a6xx_gen1_low !supports_double_threadsize):
++    // SP_CS_CTRL_REG0 & HLSQ_CS_CNTL_1 take THREAD128 while HLSQ_FS_CNTL_0 carries the real threadsize (THREAD64).
++    a6xx_threadsize threadsize = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? THREAD128 : THREAD64;
++    a6xx_threadsize csThreadsize = kSupportsDoubleThreadsize ? threadsize : THREAD128;
++    uint32_t subgroup = (kSupportsDoubleThreadsize && k.doubleThreadsize) ? 2 * kThreadsizeBase : kThreadsizeBase;
+ 
+     // --- the buffers: one descriptor per IBO slot, sized as the kernel declared or as the buffer is ---
+     uint32_t nibo = std::max(k.numBufs, k.numIbos);
+@@ -454,7 +457,7 @@
+         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
+     }
+     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
+-        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
++        spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, csThreadsize, k.mergedRegs, k.earlyPreamble));
+     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
+     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
+     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
+@@ -463,8 +466,11 @@
+         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
+     }
+     {
+-        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
++        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(csThreadsize)};
+         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
++        if (!kSupportsDoubleThreadsize) {
++            reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(threadsize));
++        }
+         if (o.hlsqCopies) {
+             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
+         }
+@@ -672,6 +678,8 @@
+     counts_.dispatches++;
+     const std::vector<uint32_t>& w = added.words();
+     closePass();   // a dispatch reads what the draws before it wrote: their pass's tail first
++    hwInited_ = false;
++    ccuMode_ = 0;
+     stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
+     stream_.packet(pm4::kNop, nullptr, 0);   // (a marker between encoders in the stream, for whoever reads it back)
+     for (size_t i = 0; i < w.size();) {
 diff --git a/src/fake_gpu.cpp b/src/fake_gpu.cpp
 --- a/src/fake_gpu.cpp
 +++ b/src/fake_gpu.cpp
@@ -638,161 +980,991 @@ diff --git a/src/iokit_transport.cpp b/src/iokit_transport.cpp
          return nullptr;
      }
      return std::unique_ptr<Transport>(new KernelGpu(c));
-diff --git a/plugin/HakiosMetalCA.m b/plugin/HakiosMetalCA.m
---- a/plugin/HakiosMetalCA.m
-+++ b/plugin/HakiosMetalCA.m
-@@ -1705,7 +1705,7 @@
- 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil, *label = nil, *chosen = nil;
- 	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *variant = nil;
- 
--	if (name != nil && [name hasPrefix:@"edr_scale_"]) {
-+	if (name != nil && [name hasPrefix:@"edr_scale_"] && access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0) {
- 		/* the stand-in at compile time too: the window server gets edr_scale by a road the library hooks do not see,
- 		 * and the later CoreAnimation's reads buffers iOS 16.5's never binds (see hm_stand_ins) */
- 		static NSData *copies[2];
-@@ -1780,6 +1780,7 @@
- 	return variant != nil ? variant : own;
+diff --git a/src/render.cpp b/src/render.cpp
+--- a/src/render.cpp
++++ b/src/render.cpp
+@@ -683,7 +683,7 @@
+                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
+                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
+                 d.dword[3] = 0;
+-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
++                d.dword[4] = kGmemBase + gmem->base[kt.fbTarget - 1u];
+                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+             }
+@@ -957,15 +957,15 @@
+ // the depth's float bits in SOLID_C0; the 2D engine sees FMT6_32_FLOAT, TILE6_3 as the image is laid out), then what
+ // tu_clear_sysmem_attachment does after a depth clear (tu_clear_blit.cc:4480-4483): the colour CCU cleaned -- the 2D
+ // engine writes through it -- and the depth CCU cleaned and invalidated, so the draw's depth test reads the fill
+-void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0) {
++void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0, bool fastSync = false) {
+     ClearWords c{};
+     c.ifmt = R2D_FLOAT32;
+     c.value[0] = fui(float(clearDepth));
+     fillStream(stream, depth, c, TILE6_3, level, slice);
+     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableDepthClearFlushAt, kDepthClearFlushValue, false);
+-    waitForWord(stream, table + kTableDepthClearFlushAt, kDepthClearFlushValue);
++    if (!fastSync) waitForWord(stream, table + kTableDepthClearFlushAt, kDepthClearFlushValue);
+     eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue, false);
+-    waitForWord(stream, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
++    if (!fastSync) waitForWord(stream, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
+     event(stream, PC_CCU_INVALIDATE_DEPTH);
+     stream.waitForIdle();
+ }
+@@ -973,7 +973,7 @@
+ // A stencil Clear: the S8 plane filled as an 8-bit integer image (r2d_clear_value's S8_UINT branch: the value in
+ // SOLID_C0, FMT6_8_UINT through R2D_INT8, TILE6_3 as the plane is laid out), then the colour CCU and the depth CCU
+ // cleaned -- the depth CCU holds stencil -- and the depth one invalidated, as depthClearStream does
+-void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, uint64_t table) {
++void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, uint64_t table, bool fastSync = false) {
+     const uint32_t W = t.width(), H = t.height();
+     const uint32_t blit = rb2dBlitCntlClear(FMT6_8_UINT, R2D_INT8);
+     const uint64_t at = t.gpuAddress() + t.stencilOffset();
+@@ -987,20 +987,20 @@
+     regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
+     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue, false);
+-    waitForWord(stream, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
++    if (!fastSync) waitForWord(stream, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
+     eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue, false);
+-    waitForWord(stream, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue);
++    if (!fastSync) waitForWord(stream, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue);
+     event(stream, PC_CCU_INVALIDATE_DEPTH);
+     stream.waitForIdle();
  }
  
-+#ifdef HAKIOS_METAL_WITH_M2V
- /* The same choice for UniXNU's Metal on Vulkan (metal_m2v=1), whose functions are its own objects: by the function's name,
-  * its label and the pipeline's (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()). */
- static const void *
-@@ -1823,6 +1824,7 @@
- 	*length = [variant length];
- 	return [variant bytes];         /* (the dictionary keeps it for good) */
- }
-+#endif
- 
- static void
- hm_dump_function(const char *label, id function, const char *key, const hakios_metal_constant *constants, unsigned count)
-@@ -2024,8 +2026,10 @@
- static NSString *
- hm_stand_in(NSString *name, BOOL found)
- {
-+	const BOOL hasSharedCA = access("/hakios/share/ca-share/QuartzCore-default.metallib", R_OK) == 0;
- 	for (size_t i = 0; name != nil && i < sizeof(hm_stand_ins) / sizeof(hm_stand_ins[0]); i++) {
--		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || hm_stand_ins[i][2][0] != 0)) {
-+		const BOOL force = hm_stand_ins[i][2][0] != 0 && hasSharedCA;
-+		if (strcmp([name UTF8String], hm_stand_ins[i][0]) == 0 && (!found || force)) {
- 			return [NSString stringWithUTF8String:hm_stand_ins[i][1]];
- 		}
- 	}
-@@ -2218,6 +2222,7 @@
- 	});
+ // the depth attachment's Clear and the stencil attachment's, each when asked for (tu_clear_sysmem_attachment, each aspect in turn)
+-void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table) {
++void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table, bool fastSync = false) {
+     if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) {
+-        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice);
++        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice, fastSync);
+     }
+     if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) {
+-        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table);
++        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table, fastSync);
+     }
  }
  
-+#ifdef HAKIOS_METAL_WITH_M2V
- /* UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h), there when the bundle is linked with it (M2V=1) */
- extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
- 				   void (*missing)(const char *, const char *)) __attribute__((weak_import));
-@@ -2234,6 +2239,7 @@
- {
- 	hm_print("metal2vulkan: no -[%s %s]\n", class, selector);
- }
-+#endif
- 
- /*
-  * The processes shown the device besides the window server: those whose Metal was seen to work (a comma-separated
-@@ -2270,7 +2276,35 @@
- 	if (name == NULL) {
- 		return false;
- 	}
--	if (strcmp(name, "backboardd") == 0) {
-+	/* Kill switch inside the bundle (reachable even by sandboxed apps): if present, hand out no device. */
-+	if (access("/System/Library/Extensions/HakiosMetal.bundle/off", F_OK) == 0) {
-+		return false;
-+	}
-+	/* Optional clients whitelist file inside the bundle (whitespace/comma-separated: NAME, *, or -NAME). */
-+	{
-+		FILE *cf = fopen("/System/Library/Extensions/HakiosMetal.bundle/clients", "r");
-+		if (cf != NULL) {
-+			char buf[1024] = "";
-+			size_t n = fread(buf, 1, sizeof(buf) - 1, cf);
-+			buf[n] = '\0';
-+			fclose(cf);
-+			bool matched = false, denied = false;
-+			for (char *p = buf; *p != '\0'; ) {
-+				while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
-+				if (*p == '\0') break;
-+				char *start = p;
-+				while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') p++;
-+				char saved = *p;
-+				*p = '\0';
-+				if (start[0] == '-' && strcmp(start + 1, name) == 0) denied = true;
-+				else if (strcmp(start, "*") == 0 || strcmp(start, name) == 0) matched = true;
-+				*p = saved;
-+			}
-+			if (denied) return false;
-+			if (matched) return true;
-+		}
-+	}
-+	if (strcmp(name, "backboardd") == 0 || strcmp(name, "hakios-metal-probe") == 0) {
- 		return true;
- 	}
- 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-@@ -2344,6 +2378,7 @@
- 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
- 		}
- 	}
-+#ifdef HAKIOS_METAL_WITH_M2V
- 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
- 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
- 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")) {
-@@ -2499,6 +2534,7 @@
- 		native_bridge_metal_first_problem(problem, sizeof(problem));
- 		hm_print("no metal2vulkan device (%s): hakios-metal's instead\n", problem);
- 	}
-+#endif
- 	hm_library_stand_ins();
- 	ca_prof_start();
- 	/* (hakios) the window server's compiled stages kept on disk (hakios-metal: compileStage's cache), so that a
-@@ -2534,6 +2570,9 @@
- 		}
- 	}
- 	setenv("HAKIOS_METAL_LISTING", "0", 0);
-+	/* iOS 16.7.16 (20H392): stop QuartzCore uploading Apple-GPU-tiled CGImageTextureData directly. */
-+	setenv("CA_USE_CGTEXTUREDATA", "0", 0);
-+	setenv("CI_USE_MTL_DAG_FOR_CIKL_SRC", "0", 0);
- 	hm_ensure_spi([self class]);
- 	hm_functions_encode_from_metadata();
- 	self = [super init];
-@@ -2613,6 +2652,7 @@
-  * it set rotation 3 over the display surface with NO answered here as well -- so the answer is the truth for whoever
-  * does ask, not what keeps backboardd going. */
- - (BOOL)supportsRenderTargetTextureRotation { return NO; }
-+- (BOOL)supportsExtendedXR10Formats { return NO; }
- 
- /* where a texture over a buffer's bytes may start, and its rows' pitch: what the texture processor takes from memory as
-  * it lies (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]). IconRendering lays its textures out by
-@@ -6403,7 +6443,9 @@
- 		size_t size = sizeof(args) - 1;
- 		const char *at;
- 
--		draws = 56;
-+		/* A610 has 128 KiB GMEM (vs 512 KiB on A635): @3x multi-MRT passes split into 100-450+ tiles without binning,
-+		 * which can exceed RedwoodGPU's 1000 ms freeBuffer timeout. Default to sysmem (0); override via metal_gmem_draws=N. */
-+		draws = 0;
- 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_gmem_draws=")) != NULL) {
- 			draws = atoi(at + strlen("metal_gmem_draws="));
- 		}
-@@ -7131,8 +7173,14 @@
- 	if (!_committed) {
- 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
- 			"this plug-in returns\n");
--	}
--	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
-+		return;
-+	}
-+	if (_sent != NULL) {
-+		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
-+		dispatch_semaphore_signal(_sent);
-+	}
-+	/* Ensure deferred recording has actually called kMsmGemSubmit so RedwoodGPU stamps surface->drawn before swap(). */
-+	hakios_metal_cb_wait_scheduled(_cb);
+@@ -1144,8 +1144,24 @@
  }
  
- - (void)waitUntilCompleted
+ // the fills, attachment by attachment as turnip clears them (tu_clear_sysmem_attachment per attachment), each waited for
+-// on its own word
+-void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kMaxColorOutputs], uint64_t table, uint32_t skip = 0) {
++// on its own word; under fastSync, batch all 2D clears and emit one non-polling CCU flush/inv + WFI (Turnip style)
++void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kMaxColorOutputs], uint64_t table, uint32_t skip = 0, bool fastSync = false) {
++    if (fastSync) {
++        uint64_t lastTs = 0;
++        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++            const Attachment a = attachmentOf(pass, i);
++            if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1)) {
++                fillStream(stream, *a.texture, c[i], TILE6_LINEAR, a.level, a.slice);
++                lastTs = clearFlushAt(table, i);
++            }
++        }
++        if (lastTs != 0) {
++            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, lastTs, kClearFlushValue, false);
++            event(stream, PC_CCU_INVALIDATE_COLOR);
++            stream.waitForIdle();
++        }
++        return;
++    }
+     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+         const Attachment a = attachmentOf(pass, i);
+         if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1)) clearStream(stream, *a.texture, c[i], clearFlushAt(table, i), a.level, a.slice);
+@@ -1195,9 +1211,9 @@
+         stream.waitForIdle();
+         reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+     }
+-    // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
+-    // registers below, since it is the LRZ it flushes
+-    if (o.lrzOff) {
++    // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under fastSync only flush
++    // on initial batchStart (subsequent passes have LRZ off when no depth is used, and passTail flushes when depth is used)
++    if (o.lrzOff && (!o.fastSync || o.batchStart)) {
+         event(stream, LRZ_FLUSH);
+     }
+     // 3. pass begin (tu6_sysmem_render_begin, tu_cmd_buffer.cc:2093-2142; fd6_emit_sysmem_prep, fd6_gmem.cc:2020-2056):
+@@ -1230,15 +1246,31 @@
+ }
+ 
+ void passTail(pm4::Stream& stream, uint64_t table, const Options& o, bool depth = false) {
+-    // 19. the tail: a WFI (as compute's), then what puts the colour in memory -- PC_CCU_FLUSH_COLOR_TS as a 4-word event
+-    // writing 1 (turnip's form, tu_cmd_buffer.cc:48-70, with a value where turnip writes a dummy) and a wait for it
+-    // (neither witness waits: both let the kernel's fence follow; the kernel's own fence here has no CCU flush,
+-    // hakios.adreno.c:3496-3516, so the wait is cheap insurance); LRZ_FLUSH as both witnesses end a pass (tu_lrz.cc:465,
+-    // fd6_gmem.cc:2114); RB_DONE_TS only under tailRbDone (in neither witness's render end); CACHE_FLUSH_TS writing 2 and
+-    // CP_WAIT_MEM_GTE for it, compute's measured tail
++    // 19. the tail: under fastSync, match Mesa 25.0.7 Turnip (tu_cmd_buffer.cc:53-68, 194-252): pipelined CCU flush events
++    // + CACHE_INVALIDATE + a single CP_WAIT_FOR_IDLE without DRAM-polling CP_WAIT_REG_MEM / CP_WAIT_MEM_GTE stalls.
++    const uint64_t ts = table + kTableTimestampsAt;
++    if (o.fastSync) {
++        if (o.tailCcuFlush) {
++            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, 1, o.tailTimestampBit);
++        }
++        if (depth && o.tailDepthFlush) {
++            eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthFlushAt, kDepthFlushValue, false);
++        }
++        if (depth && o.tailLrzFlush) {
++            event(stream, LRZ_FLUSH);
++        }
++        if (o.tailRbDone) {
++            eventTimestamp(stream, RB_DONE_TS, ts + 8, 3, o.tailTimestampBit);
++        }
++        if (o.tailCacheFlush) {
++            eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
++        }
++        event(stream, CACHE_INVALIDATE);
++        stream.waitForIdle();
++        return;
++    }
+     stream.waitForIdle();
+     {
+-        const uint64_t ts = table + kTableTimestampsAt;
+         if (o.tailCcuFlush) {
+             eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, 1, o.tailTimestampBit);
+             waitForWord(stream, ts, 1);
+@@ -1271,7 +1303,7 @@
+ // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
+ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
+                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
+-                const Options& o, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false) {
++                const Options& o, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, const DrawHint* hint = nullptr) {
+     const Stage& vs = program.vs;
+     // A [[color(n)]] the pass has no attachment n for is written nowhere: Metal leaves that pipeline slot's format Invalid
+     // and discards the output (CoreAnimation's fixed_frag_lph_cpf writes three into passes of one). The stage is drawn
+@@ -1551,10 +1583,11 @@
+     } else if (uint64_t(sc.x) + sc.width > W || uint64_t(sc.y) + sc.height > H) {
+         return refuse(why, "scissor (" + n(sc.x) + ", " + n(sc.y) + ", " + n(sc.width) + ", " + n(sc.height) + ") lies outside the " + n(W) + " x " + n(H) + " target");
+     }
+-    // --- the link: ir3_link_shaders over the two stages' tables (src/link.cpp), recomputed here so that a hand-built
+-    // Program needs none and the one linkProgram stored cannot disagree with the registers
++    // --- the link: ir3_link_shaders over the two stages' tables (src/link.cpp), cached per CommandBuffer when hint provides it
+     Linkage link{};
+-    if (!render::link(vs, fs, &link, why)) {
++    if (hint != nullptr && hint->cachedLink != nullptr) {
++        link = *hint->cachedLink;
++    } else if (!render::link(vs, fs, &link, why)) {
+         return false;
+     }
+     if (link.cnt == 0 || link.cnt > kMaxStageOutputs || link.positionLoc == kLocNone || link.maxLoc == 0) {
+@@ -1565,14 +1598,18 @@
+     if (whole) {
+         tableStart(tableCpu);
+     }
+-    memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
+-    memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
+-    memset(tableCpu + kFsTexConstAt, 0, kMaxTextureSlots * 64);
+-    memset(tableCpu + kFsTexSampAt, 0, kMaxTextureSlots * 16);
+-    memcpy(tableCpu + kFsTexConstAt, fsTex.texWords, sizeof fsTex.texWords);
+-    memcpy(tableCpu + kFsTexSampAt, fsTex.sampWords, sizeof fsTex.sampWords);
+-    memcpy(tableCpu + kVsTexConstAt, vsTex.texWords, sizeof vsTex.texWords);
+-    memcpy(tableCpu + kVsTexSampAt, vsTex.sampWords, sizeof vsTex.sampWords);
++    if (fs.fbRead && gmem == nullptr && !o.fastSync) {
++        memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before waitForWord polls it)
++    }
++    if (ibos.count != 0) memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
++    if (fsTex.numTex != 0) {
++        memcpy(tableCpu + kFsTexConstAt, fsTex.texWords, size_t(fsTex.numTex) * 64);
++        if (fsTex.numSamp != 0) memcpy(tableCpu + kFsTexSampAt, fsTex.sampWords, size_t(fsTex.numSamp) * 16);
++    }
++    if (vsTex.numTex != 0) {
++        memcpy(tableCpu + kVsTexConstAt, vsTex.texWords, size_t(vsTex.numTex) * 64);
++        if (vsTex.numSamp != 0) memcpy(tableCpu + kVsTexSampAt, vsTex.sampWords, size_t(vsTex.numSamp) * 16);
++    }
+     MrtWords mrts[kMaxColorOutputs] = {};
+     uint32_t srgbMask = 0;
+     for (uint32_t i = 0; i < numRt; i++) {
+@@ -1598,15 +1635,15 @@
+     for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
+         if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+     }
+-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
++    const a6xx_threadsize fsThreads = (kSupportsDoubleThreadsize && fs.k.doubleThreadsize) ? THREAD128 : THREAD64;
+     const uint32_t* ij = fs.ijRegid;
+ 
+     if (whole) {
+         passStart(stream, W, H, table, o);
+         // a Clear: the 2D engine fills the target before any draw state is written, as turnip's subpass begin does it;
+         // the depth attachment's Clear after it (tu_clear_sysmem_attachment, each attachment in turn)
+-        clearAll(stream, pass, clears, table);
+-        zsClears(stream, pass, table);
++        clearAll(stream, pass, clears, table, 0, o.fastSync);
++        zsClears(stream, pass, table, o.fastSync);
+     }
+     // A framebuffer fetch reads the target through the texture unit while the RB writes it through the colour CCU: what
+     // the draws before this one (or the pass's Clear) wrote is put in memory and the texture caches dropped before it
+@@ -1641,11 +1678,17 @@
+         stream.waitForIdle();
+     }
+     if (barrier && gmem == nullptr) {
+-        stream.waitForIdle();
+-        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
+-        waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
+-        event(stream, CACHE_INVALIDATE);
+-        stream.waitForIdle();
++        if (o.fastSync) {
++            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
++            event(stream, CACHE_INVALIDATE);
++            stream.waitForIdle();
++        } else {
++            stream.waitForIdle();
++            eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
++            waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
++            event(stream, CACHE_INVALIDATE);
++            stream.waitForIdle();
++        }
+     }
+     // 4. no depth attachment (tu6_emit_zs :415-433; fd6 emit_zs(NULL), fd6_gmem.cc:231-247): RB_DEPTH_BUFFER_INFO
+     // DEPTH6_NONE with its pitches and bases 0, GRAS_SU_DEPTH_BUFFER_INFO 0, RB_STENCIL_INFO 0
+@@ -1719,7 +1762,19 @@
+     if (o.renderCntl) {
+         uint32_t flagMrts = 0;
+         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
+-        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
++        const uint32_t rc = o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts);
++        if (kHasCpRegWrite) {
++            // Mesa 25.0.7 tu6_emit_render_cntl / fd6_emit_render_cntl (a6xx_base.has_cp_reg_write):
++            // A610 requires CP_REG_WRITE(TRACK_RENDER_CNTL) so SQE inserts WFI on binning/bypass transitions.
++            if (gmem != nullptr) {
++                const uint32_t cond[2] = {CP_COND_REG_EXEC_0_MODE_RENDER_MODE | CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM, 4u};
++                stream.packet(CP_COND_REG_EXEC, cond, 2);
++            }
++            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rc};
++            stream.packet(CP_REG_WRITE, rw, 3);
++        } else {
++            reg(stream, REG_A6XX_RB_RENDER_CNTL, rc);
++        }
+     }
+     // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
+     // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
+@@ -1733,9 +1788,18 @@
+     // stage with HS, DS and GS off (NTEX = NSAMP = num_samp = 0; CONSTLEN in the field's units of 4 vec4, the FS's 0 is
+     // ENABLED alone), SP_IBO_COUNT 0 (fd6's nibo(fs))
+     if (o.programConfig) {
+-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
+-            A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+-                A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
++        uint32_t inv = A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
++                       A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO;
++        if (hint != nullptr) {
++            inv = 0;
++            if (hint->hlsqInvMask & 1u) inv |= A6XX_HLSQ_INVALIDATE_CMD_VS_STATE;
++            if (hint->hlsqInvMask & 2u) inv |= A6XX_HLSQ_INVALIDATE_CMD_HS_STATE;
++            if (hint->hlsqInvMask & 4u) inv |= A6XX_HLSQ_INVALIDATE_CMD_DS_STATE;
++            if (hint->hlsqInvMask & 8u) inv |= A6XX_HLSQ_INVALIDATE_CMD_GS_STATE;
++            if (hint->hlsqInvMask & 16u) inv |= A6XX_HLSQ_INVALIDATE_CMD_FS_STATE;
++            if ((hint->hlsqInvMask & 32u) || ibos.count != 0) inv |= A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO;
++        }
++        if (inv != 0) reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, inv);
+         reg(stream, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numSsbos));
+         reg(stream, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
+         reg(stream, REG_A6XX_SP_HS_CONFIG, 0);
+@@ -1766,7 +1830,7 @@
+     // ... then the pushed constant ranges, indirect, as compute uploads them (fd6_emit_user_consts / tu6_emit_xs's ranges,
+     // tu_shader.cc:1397-1421) into the stage's own block
+     auto programOf = [&](const Stage& s, const Bindings& b, const std::vector<PushedRange>& ranges, const std::vector<uint32_t>& ubos, uint64_t address,
+-                         uint32_t ctrlReg0, uint32_t regCtrl0, uint32_t regInstrlen, uint32_t regObjFirstExec, uint32_t regHwStackOffset) {
++                         uint32_t ctrlReg0, uint32_t regCtrl0, uint32_t regInstrlen, uint32_t regObjFirstExec, uint32_t regHwStackOffset, bool skipPreload) {
+         reg(stream, regCtrl0, ctrlReg0);
+         reg(stream, regInstrlen, s.k.instrlen);
+         // (the CS's field helpers: the VS's and the FS's registers lay their fields out the same, and tu6_emit_xs writes
+@@ -1776,11 +1840,13 @@
+              {0, uint32_t(address), uint32_t(address >> 32), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber), uint32_t(pm.address),
+               uint32_t(pm.address >> 32), A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)});
+         reg(stream, regHwStackOffset, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
+-        loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
+-        if (s.k.numImmediates != 0) {
+-            std::vector<uint32_t> imm(s.k.immediates, s.k.immediates + s.k.numImmediates);
+-            imm.resize((imm.size() + 3) & ~size_t(3), 0);
+-            loadDirect(stream, s, ST6_CONSTANTS, s.k.immediatesOffsetVec4, uint32_t(imm.size() / 4), imm.data(), uint32_t(imm.size()));
++        if (!skipPreload) {
++            loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
++            if (s.k.numImmediates != 0) {
++                std::vector<uint32_t> imm(s.k.immediates, s.k.immediates + s.k.numImmediates);
++                imm.resize((imm.size() + 3) & ~size_t(3), 0);
++                loadDirect(stream, s, ST6_CONSTANTS, s.k.immediatesOffsetVec4, uint32_t(imm.size() / 4), imm.data(), uint32_t(imm.size()));
++            }
+         }
+         for (const PushedRange& r : ranges) {
+             if (r.copy) {
+@@ -1804,7 +1870,8 @@
+     };
+     if (o.programVs) {
+         programOf(vs, vsBindings, vsRanges, vsUbos, vsProgram, spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble),
+-                  REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET);
++                  REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET,
++                  hint != nullptr && hint->skipVsPreload);
+     }
+     // 10a. the VS's driver params, every draw since they are the draw's own (tu6_emit_vs_params, tu_cmd_buffer.cc:
+     // 6135-6205: one vec4 of draw id, vertex offset, first instance, 0). The AIR front end reads Metal's [[base_vertex]]
+@@ -1819,7 +1886,8 @@
+         programOf(fs, fsBindings, fsRanges, fsUbos, fsProgram,
+                   spFsCtrlReg0(uint32_t(fs.k.maxReg + 1), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0, fs.needFullQuad != 0,
+                                fs.needPixlod != 0, fs.k.earlyPreamble, fs.k.mergedRegs),
+-                  REG_A6XX_SP_FS_CTRL_REG0, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET);
++                  REG_A6XX_SP_FS_CTRL_REG0, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET,
++                  hint != nullptr && hint->skipFsPreload);
+     }
+     // 10b. the FS's textures and samplers, Gallium's FS_TEX group in its order (fd6_texture.cc:593-687): the samplers into
+     // SB6_FS_TEX as ST6_SHADER (16 bytes a unit), their pointer, the textures as ST6_CONSTANTS (64), their pointer, the
+@@ -1863,7 +1931,15 @@
+     // each used fetch by Metal buffer index (BASE, SIZE to the bound end, STRIDE); the 32 fetch sizes were zeroed at the
+     // batch start, so an unused fetch reads nothing (fd6_emit.cc:1056-1059).
+     if (o.vfd) {
+-        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
++        if (hint == nullptr || !hint->skipMultiview) {
++            if (kHasCpRegWrite) {
++                // Mesa 25.0.7 tu_shader.cc:1919-1926 (has_cp_reg_write): emits extra 0x3f event when multiview is disabled.
++                const uint32_t rw[3] = {UNK_EVENT_WRITE, REG_A6XX_PC_MULTIVIEW_CNTL, 0u};
++                stream.packet(CP_REG_WRITE, rw, 3);
++            } else {
++                reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
++            }
++        }
+         reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
+         regs(stream, REG_A6XX_VFD_CONTROL_0,
+              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
+@@ -2004,10 +2080,12 @@
+         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
+         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
+         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
+-        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
++        if (kHasLegacyPipelineShadingRate) {
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
++            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
++        }
+         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
+         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
+         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
+@@ -2110,6 +2188,7 @@
+         event(stream, ZPASS_DONE);
+     }
+     if (indirect) {
++        if (kIndirectDrawWfmQuirk) stream.waitForMe();
+         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
+         // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
+         const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
+@@ -2168,8 +2247,8 @@
+ 
+ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
+                   const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
+-                  const Options& o, const GmemPlan* gmem, bool afterFetch) {
+-    return encodeDraw(stream, program, pass, draw, vsBindings, fsBindings, vsProgram, fsProgram, table, tableCpu, why, o, false, gmem, afterFetch);
++                  const Options& o, const GmemPlan* gmem, bool afterFetch, const DrawHint* hint) {
++    return encodeDraw(stream, program, pass, draw, vsBindings, fsBindings, vsProgram, fsProgram, table, tableCpu, why, o, false, gmem, afterFetch, hint);
+ }
+ 
+ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {
+@@ -2182,8 +2261,8 @@
+     }
+     tableStart(tableCpu);
+     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
+-    clearAll(stream, pass, clears, table, skipClears);
+-    zsClears(stream, pass, table);
++    clearAll(stream, pass, clears, table, skipClears, o.fastSync);
++    zsClears(stream, pass, table, o.fastSync);
+     return true;
+ }
+ 
+@@ -2192,7 +2271,26 @@
+ namespace {
+ uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+ uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
++
++bool vscPipeGrid(uint32_t cols, uint32_t rows, uint32_t* outTppX, uint32_t* outTppY) {
++    if (cols == 0 || rows == 0) return false;
++    uint32_t tppY = std::max<uint32_t>(1, divUp(rows, kNumVscPipes));
++    uint32_t tppX = 1;
++    while (divUp(rows, tppY) * divUp(cols, tppX) > kNumVscPipes) tppX++;
++    uint32_t altX = std::max<uint32_t>(1, divUp(cols, kNumVscPipes));
++    uint32_t altY = 1;
++    while (divUp(rows, altY) * divUp(cols, altX) > kNumVscPipes) altY++;
++    if (altX * altY < tppX * tppY && divUp(rows, altY) * divUp(cols, altX) <= kNumVscPipes) {
++        tppX = altX;
++        tppY = altY;
++    }
++    if (outTppX != nullptr) *outTppX = tppX;
++    if (outTppY != nullptr) *outTppY = tppY;
++    return divUp(rows, tppY) * divUp(cols, tppX) <= kNumVscPipes && tppX * tppY <= 32;
++}
+ }  // namespace
++
++bool gmemCanBin(const GmemPlan& plan) { return vscPipeGrid(plan.cols, plan.rows, nullptr, nullptr); }
+ 
+ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely) {
+     likely |= 1u;   // (attachment 0: every pass draws into it)
+@@ -2229,11 +2327,13 @@
+         }
+         if ((likely >> i) & 1) bytes += f.bytesPerPixel;
+     }
+-    // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
+-    // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
+-    // the bins: a stray write there would show, not hang the colour cache above them)
++    // GMEM below the colour cache in shares by bytes a pixel, aligned to kGmemBaseAlign (4 KiB on A610 per Mesa 25.0.7
++    // tu_pass.cc:578, gmem_align = 8 * tile_align_w * tile_align_h), utilizing the full 124 KiB across planned attachments.
+     GmemPlan p;
+-    uint32_t before = 0;
++    const uint32_t totalBlocks = kGmemCcuColorOffset / kGmemBaseAlign;
++    uint32_t blocks[kMaxColorOutputs] = {};
++    uint32_t usedBlocks = 0;
++    uint32_t plannedCount = 0;
+     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+         const Attachment a = attachmentOf(pass, i);
+         if (a.texture == nullptr) continue;
+@@ -2242,9 +2342,41 @@
+             p.unplanned |= 1u << i;
+             continue;
+         }
+-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+-        before += p.bpp[i];
+-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
++        plannedCount++;
++        blocks[i] = std::max<uint32_t>(1, totalBlocks * p.bpp[i] / bytes);
++        usedBlocks += blocks[i];
++    }
++    if (plannedCount == 0 || totalBlocks < plannedCount) return refuse(why, "not enough GMEM blocks for attachments");
++    while (usedBlocks > totalBlocks) {
++        uint32_t best = kMaxColorOutputs;
++        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++            if (blocks[i] > 1 && (best == kMaxColorOutputs || blocks[i] > blocks[best])) best = i;
++        }
++        if (best == kMaxColorOutputs) break;
++        blocks[best]--;
++        usedBlocks--;
++    }
++    while (usedBlocks < totalBlocks) {
++        uint32_t best = kMaxColorOutputs;
++        uint32_t bestPx = ~0u;
++        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++            if (blocks[i] == 0) continue;
++            const uint32_t px = (blocks[i] * kGmemBaseAlign) / p.bpp[i];
++            if (px < bestPx) {
++                bestPx = px;
++                best = i;
++            }
++        }
++        if (best == kMaxColorOutputs) break;
++        blocks[best]++;
++        usedBlocks++;
++    }
++    uint32_t off = 0;
++    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++        if (blocks[i] == 0) continue;
++        p.base[i] = off;
++        p.room[i] = blocks[i] * kGmemBaseAlign;
++        off += p.room[i];
+     }
+     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
+     if (!gmemTiles(&p, whole)) return refuse(why, "a bin too wide for GMEM");
+@@ -2258,28 +2390,65 @@
+     p.y0 = area[1] & ~(kTileAlignH - 1);
+     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
+     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
+-    // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
+-    // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
++    // written before the area was known), and a tile laid out narrower read through it as sheared rows. When picking the
++    // initial bin width, search valid widths to minimize total tile count while preferring VSC-compatible, well-proportioned tiles.
+     if (p.binW == 0) {
+-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
+-        p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
++        const uint32_t minCols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
++        const uint32_t maxCols = std::max(minCols, divUp(w, kTileAlignW));
++        bool found = false;
++        uint32_t bestVscPen = 2, bestWidePen = 3, bestTiles = ~0u, bestAspect = ~0u;
++        uint32_t bestCols = 0, bestRows = 0, bestBinW = 0, bestBinH = 0;
++        for (uint32_t cols = minCols; cols <= maxCols; cols++) {
++            const uint32_t binW = alignUp(divUp(w, cols), kTileAlignW);
++            if (binW > kTileMaxW) continue;
++            uint32_t fit = kTileMaxH;
++            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++                if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
++            }
++            if (fit < kTileAlignH) continue;
++            const uint32_t rows = divUp(h, fit);
++            const uint32_t binH = alignUp(divUp(h, rows), kTileAlignH);
++            const uint32_t tiles = cols * rows;
++            const uint32_t vscPen = vscPipeGrid(cols, rows, nullptr, nullptr) ? 0u : 1u;
++            const uint32_t widePen = binW >= 128 ? 0u : (binW >= 64 ? 1u : 2u);
++            const uint32_t aspect = std::max(binW * 100u / binH, binH * 100u / binW);
++            if (!found || vscPen < bestVscPen ||
++                (vscPen == bestVscPen && (widePen < bestWidePen ||
++                (widePen == bestWidePen && (tiles < bestTiles ||
++                (tiles == bestTiles && aspect < bestAspect)))))) {
++                found = true;
++                bestVscPen = vscPen;
++                bestWidePen = widePen;
++                bestTiles = tiles;
++                bestAspect = aspect;
++                bestCols = cols;
++                bestRows = rows;
++                bestBinW = binW;
++                bestBinH = binH;
++            }
++        }
++        if (!found) return false;
++        p.cols = bestCols;
++        p.rows = bestRows;
++        p.binW = bestBinW;
++        p.binH = bestBinH;
+     } else {
+         p.cols = divUp(w, p.binW);
+-    }
+-    uint32_t fit = kTileMaxH;
+-    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+-        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (p.binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
+-    }
+-    if (fit < kTileAlignH) return false;
+-    p.rows = divUp(h, fit);
+-    p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
++        uint32_t fit = kTileMaxH;
++        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
++            if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (p.binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
++        }
++        if (fit < kTileAlignH) return false;
++        p.rows = divUp(h, fit);
++        p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
++    }
+     for (uint32_t k = 0; k < 4; k++) p.area[k] = area[k];
+     *plan = p;
+     return true;
+ }
+ 
+ bool gmemShare(GmemPlan* plan, uint32_t touched) {
+-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
++    const uint32_t top = kGmemCcuColorOffset & ~(kGmemBaseAlign - 1);
+     bool changed = false;
+     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+         if (plan->bpp[i] == 0) continue;
+@@ -2440,11 +2609,9 @@
+         event(stream, BLIT);
+     };
+     const uint32_t bin = binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
+-    // The pipes: as fd's gmem layout groups bins (freedreno_gmem.c: tpp_y up by 2 until the rows fit the pipes, then
+-    // tpp_x up by 1), and each tile's place in its pipe the order the tiles are drawn in
++    // The pipes: exact minimum grouping within kNumVscPipes and <= 32 bins/pipe (CP_SET_BIN_DATA5_0's 5-bit VSC_N).
+     uint32_t tppX = 1, tppY = 1;
+-    while (divUp(plan.rows, tppY) > kNumVscPipes) tppY += 2;
+-    while (divUp(plan.rows, tppY) * divUp(plan.cols, tppX) > kNumVscPipes) tppX++;
++    if (!vscPipeGrid(plan.cols, plan.rows, &tppX, &tppY)) vsc = 0;
+     const uint32_t pipesX = divUp(plan.cols, tppX);
+     const uint64_t drawStrm = vsc, drawSizes = vsc + uint64_t(kNumVscPipes) * kVscDrawPitch, primStrm = drawSizes + kVscSizesBytes;
+     auto crumb = [&](uint32_t v) {
+@@ -2464,6 +2631,10 @@
+         reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binning);
+         reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
+         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
++        if (kHasCpRegWrite) {
++            const uint32_t rw[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_BINNING};
++            stream.packet(CP_REG_WRITE, rw, 3);
++        }
+         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
+         reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
+         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
+@@ -2472,7 +2643,7 @@
+             uint32_t p = 0;
+             for (uint32_t y = 0; y < plan.rows; y += tppY) {
+                 for (uint32_t x = 0; x < plan.cols; x += tppX) {
+-                    pipes[p++] = vscPipeConfig(x, y, std::min(tppX, plan.cols - x), std::min(tppY, plan.rows - y));
++                    if (p < kNumVscPipes) pipes[p++] = vscPipeConfig(x, y, std::min(tppX, plan.cols - x), std::min(tppY, plan.rows - y));
+                 }
+             }
+             stream.registers(REG_A6XX_VSC_PIPE_CONFIG_REG, pipes, kNumVscPipes);
+@@ -2513,7 +2684,7 @@
+         // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
+         for (uint32_t k = 0; o.gmemBinningTrace && k < 3; k++) {
+             const uint64_t at = drawSizes + kVscTraceAt + 0x80 * (k + 1);
+-            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | 32u << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
++            const uint32_t w[3] = {(0x0c38u + 0x20u * k) | kNumVscPipes << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
+             stream.packet(CP_REG_TO_MEM, w, 3);
+         }
+     }
+@@ -2602,10 +2773,14 @@
+             crumb(0x400 + ty * plan.cols + tx);
+         }
+     }
+-    // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX), waited
+-    // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
++    // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX),
++    // then the CCU back where every other pass here expects it
+     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
+-    waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
++    if (o.fastSync) {
++        event(stream, CACHE_INVALIDATE);
++    } else {
++        waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
++    }
+     stream.waitForIdle();
+     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+     crumb(0x999);
+@@ -2625,9 +2800,14 @@
+     }
+     tableStart(tableCpu);
+     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
+-    clearAll(stream, pass, clears, table);
+-    zsClears(stream, pass, table);
+-    passTail(stream, table, o, pass.depth != nullptr);
++    clearAll(stream, pass, clears, table, 0, o.fastSync);
++    zsClears(stream, pass, table, o.fastSync);
++    if (o.fastSync) {
++        event(stream, CACHE_INVALIDATE);
++        stream.waitForIdle();
++    } else {
++        passTail(stream, table, o, pass.depth != nullptr);
++    }
+     return true;
+ }
+ 
+@@ -2762,6 +2942,12 @@
+     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+     // what a Clear's fill does after it, and then the pass's tail: the copy is in memory when the next thing reads it
+     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
++    if (o.fastSync) {
++        event(stream, PC_CCU_INVALIDATE_COLOR);
++        event(stream, CACHE_INVALIDATE);
++        stream.waitForIdle();
++        return true;
++    }
+     waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+     event(stream, PC_CCU_INVALIDATE_COLOR);
+     stream.waitForIdle();
+@@ -2797,6 +2983,12 @@
+         length -= w;
+     }
+     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
++    if (o.fastSync) {
++        event(stream, PC_CCU_INVALIDATE_COLOR);
++        event(stream, CACHE_INVALIDATE);
++        stream.waitForIdle();
++        return;
++    }
+     waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+     event(stream, PC_CCU_INVALIDATE_COLOR);
+     stream.waitForIdle();
+@@ -2852,7 +3044,7 @@
+             switch (h.opcode) {
+             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
+             case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
+-            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
++            case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM: case CP_REG_WRITE: case CP_COND_REG_EXEC:
+             case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
+                 break;
+             default:
+@@ -3046,6 +3238,7 @@
+     pm4::Stream& bodySys = drawBodySys_;
+     body.clear();
+     bodySys.clear();
++    const uint8_t wantedCcu = options.ccuConcurrentResolve ? 2u : 1u;
+     if (!joins) {
+         if (!piece(render::kTableBytes, &passTable, &why)) {
+             return fail(std::string("no memory for the pass's table: ") + why);
+@@ -3058,8 +3251,14 @@
+                 if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
+             }
+         }
+-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_) ||
+-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options))) {
++        render::Options beginOpts = options;
++        if (!strictSync_) {
++            beginOpts.batchStart = options.batchStart && !hwInited_;
++            beginOpts.ccuCntl = options.ccuCntl && ccuMode_ != wantedCcu;
++            beginOpts.fastSync = true;
++        }
++        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, gmemClears_) ||
++            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts))) {
+             gmemClears_ = 0;
+             return refuseWork(why);
+         }
+@@ -3086,6 +3285,81 @@
+             encodeOptions.vpc = encodeOptions.fsInputs = encodeOptions.fsOutputs = false;
+         }
+     }
++    const uint32_t drawNumRt = program.fs.dualSrcBlend ? 1u : std::max<uint32_t>(program.fs.numColorOutputs, 1u);
++    const Texture* firstAtt = pass.color0;
++    for (uint32_t i = 0; firstAtt == nullptr && i < kMaxColorOutputs - 1; i++) firstAtt = pass.more[i].texture;
++    uint32_t flagMrts = 0;
++    for (uint32_t i = 0; i < drawNumRt && i < kMaxColorOutputs; i++) {
++        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
++        const Texture* named = t != nullptr ? t : firstAtt;
++        if (named != nullptr && named->compressed()) flagMrts |= 1u << i;
++    }
++    const uint32_t drawRenderCntl = options.renderCntlZero ? 0u : a6xx::rbRenderCntlSysmem() | a6xx::A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts);
++    bool hasIbo = program.vs.k.numSsbos != 0 || program.fs.k.numSsbos != 0;
++    for (const Stage* st : {&program.vs, &program.fs}) {
++        for (uint32_t i = 0; !hasIbo && i < kMaxTextureSlots && i < st->k.numTextureSlots; i++) {
++            if (st->k.textures[i].kind == kTexImage) hasIbo = true;
++        }
++    }
++    const uint64_t vsPvt = program.vs.k.pvtmemSize != 0 ? vsb->privateMemory.address : 0;
++    const uint64_t fsPvt = program.fs.k.pvtmemSize != 0 ? fsb->privateMemory.address : 0;
++    const Linkage* cachedLink = nullptr;
++    for (size_t i = 0; i < kLinkCacheSize; i++) {
++        const LinkCacheEntry& e = linkCache_[i];
++        if (e.vsProgram == vsProgram && e.fsProgram == fsProgram &&
++            e.vsOutputs == program.vs.numOutputs && e.fsInputs == program.fs.numInputs && e.fsTotalIn == program.fs.totalIn) {
++            cachedLink = &e.link;
++            break;
++        }
++    }
++    if (cachedLink == nullptr && program.vs.kind == kStageVertex && program.fs.kind == kStageFragment) {
++        Linkage linked{};
++        std::string linkWhy;
++        if (render::link(program.vs, program.fs, &linked, &linkWhy)) {
++            LinkCacheEntry& slot = linkCache_[linkCacheNext_ % kLinkCacheSize];
++            linkCacheNext_++;
++            slot.vsProgram = vsProgram;
++            slot.fsProgram = fsProgram;
++            slot.vsOutputs = program.vs.numOutputs;
++            slot.fsInputs = program.fs.numInputs;
++            slot.fsTotalIn = program.fs.totalIn;
++            slot.link = linked;
++            cachedLink = &slot.link;
++        }
++    }
++    render::DrawHint hint{};
++    hint.cachedLink = cachedLink;
++    if (joins && !open_->forgot && options.dedupRegs && !strictSync_) {
++        if (open_->hasRenderCntl && open_->lastRenderCntl == drawRenderCntl) {
++            encodeOptions.renderCntl = false;
++        }
++        hint.skipMultiview = open_->multiviewEmitted;
++        const bool sameVs = open_->lastVsProgram == vsProgram &&
++                            open_->lastVsInstrLen == program.vs.k.instrlen &&
++                            open_->lastVsConstLen == program.vs.k.constlen &&
++                            open_->lastVsImmCount == program.vs.k.numImmediates &&
++                            open_->lastVsImmOff == program.vs.k.immediatesOffsetVec4 &&
++                            open_->lastVsImmPtr == program.vs.k.immediates &&
++                            open_->lastVsNumSamp == program.vs.k.numSamp &&
++                            open_->lastVsNumSsbos == program.vs.k.numSsbos &&
++                            open_->lastVsPvt == vsPvt;
++        const bool sameFs = open_->lastFsProgram == fsProgram &&
++                            open_->lastFsInstrLen == program.fs.k.instrlen &&
++                            open_->lastFsConstLen == program.fs.k.constlen &&
++                            open_->lastFsImmCount == program.fs.k.numImmediates &&
++                            open_->lastFsImmOff == program.fs.k.immediatesOffsetVec4 &&
++                            open_->lastFsImmPtr == program.fs.k.immediates &&
++                            open_->lastFsNumSamp == program.fs.k.numSamp &&
++                            open_->lastFsNumSsbos == program.fs.k.numSsbos &&
++                            open_->lastFsPvt == fsPvt;
++        hint.skipVsPreload = sameVs;
++        hint.skipFsPreload = sameFs;
++        hint.hlsqInvMask = 0;
++        if (!sameVs) hint.hlsqInvMask |= 1u;
++        if (!sameFs) hint.hlsqInvMask |= 16u;
++        if (hasIbo || open_->lastIboCount != 0) hint.hlsqInvMask |= 32u;
++    }
++    encodeOptions.fastSync = !strictSync_;
+     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
+     if (gmemOff_ & kGmemSysmemUnordered) encodeOptions.fbReadOrderedSysmem = false;
+     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
+@@ -3095,7 +3369,7 @@
+     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
+     if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
+     if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
+-                              gmem ? &plan : nullptr, afterFetch)) {
++                              gmem ? &plan : nullptr, afterFetch, &hint)) {
+         gmemClears_ = 0;
+         return refuseWork(why);
+     }
+@@ -3112,7 +3386,7 @@
+         sysOptions.fbReadOrderAll = false;
+         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
+         if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
+-                                  sysOptions, nullptr, joins && open_->lastFetched)) {
++                                  sysOptions, nullptr, joins && open_->lastFetched, &hint)) {
+             gmemClears_ = 0;
+             return refuseWork(why);
+         }
+@@ -3146,6 +3420,8 @@
+         } else {
+             appendStream(stream_, head);
+         }
++        if (options.batchStart) hwInited_ = true;
++        if (options.ccuCntl) ccuMode_ = wantedCcu;
+         open_->dual = dual;
+         open_->gmem = gmem;
+         open_->plan = plan;
+@@ -3205,9 +3481,55 @@
+         bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs);
+         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
+         open_->staticKey = forgot ? std::vector<uint8_t>() : std::move(staticKey);
++        open_->forgot = forgot;
++        if (forgot) {
++            open_->multiviewEmitted = false;
++            open_->hasRenderCntl = false;
++            open_->lastVsProgram = 0;
++            open_->lastFsProgram = 0;
++            open_->lastIboCount = 1;
++        } else {
++            if (options.vfd) open_->multiviewEmitted = true;
++            if (options.renderCntl) {
++                open_->hasRenderCntl = true;
++                open_->lastRenderCntl = drawRenderCntl;
++            }
++            if (options.programVs) {
++                open_->lastVsProgram = vsProgram;
++                open_->lastVsPvt = vsPvt;
++                open_->lastVsImmPtr = program.vs.k.immediates;
++                open_->lastVsInstrLen = program.vs.k.instrlen;
++                open_->lastVsConstLen = program.vs.k.constlen;
++                open_->lastVsImmCount = program.vs.k.numImmediates;
++                open_->lastVsImmOff = program.vs.k.immediatesOffsetVec4;
++                open_->lastVsNumSamp = program.vs.k.numSamp;
++                open_->lastVsNumSsbos = program.vs.k.numSsbos;
++            }
++            if (options.programFs) {
++                open_->lastFsProgram = fsProgram;
++                open_->lastFsPvt = fsPvt;
++                open_->lastFsImmPtr = program.fs.k.immediates;
++                open_->lastFsInstrLen = program.fs.k.instrlen;
++                open_->lastFsConstLen = program.fs.k.constlen;
++                open_->lastFsImmCount = program.fs.k.numImmediates;
++                open_->lastFsImmOff = program.fs.k.immediatesOffsetVec4;
++                open_->lastFsNumSamp = program.fs.k.numSamp;
++                open_->lastFsNumSsbos = program.fs.k.numSsbos;
++            }
++            open_->lastIboCount = hasIbo ? 1u : 0u;
++        }
+     } else {
+         appendStream(into, body);
+         if (open_->dual) appendStream(open_->sysStream, bodySys);
++    }
++    if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) ||
++        (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) {
++        open_->wroteStorage = true;
++    }
++    for (const Stage* st : {&program.vs, &program.fs}) {
++        for (uint32_t i = 0; !open_->wroteStorage && i < kMaxTextureSlots && i < st->k.numTextureSlots; i++) {
++            if (st->k.textures[i].kind == kTexImage && st->k.textures[i].write) open_->wroteStorage = true;
++        }
+     }
+     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
+     counts_.draws++;
+@@ -3303,9 +3625,19 @@
+         return fail(std::string("no memory for the copy's table: ") + why);
+     }
+     pm4::Stream added;
+-    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options)) {
++    const uint8_t wantedCcu = options.ccuConcurrentResolve ? 2u : 1u;
++    render::Options blitOpts = options;
++    if (!strictSync_) {
++        blitOpts.batchStart = options.batchStart && !hwInited_;
++        blitOpts.ccuCntl = options.ccuCntl && ccuMode_ != wantedCcu;
++        blitOpts.fastSync = true;
++        blitOpts.tailCacheFlush = false;
++    }
++    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, blitOpts)) {
+         return refuseWork(why);
+     }
++    if (options.batchStart) hwInited_ = true;
++    if (options.ccuCntl) ccuMode_ = wantedCcu;
+     counts_.copies++;
+     stampStart(kPassCopy, d.w, d.h);
+     appendStream(stream_, added);
+@@ -3373,6 +3705,8 @@
+     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
+     other.closePass();
+     appendStream(stream_, other.stream_);
++    hwInited_ = false;
++    ccuMode_ = 0;
+     other.stream_ = pm4::Stream{};
+     uses_.insert(uses_.end(), other.uses_.begin(), other.uses_.end());
+     kept_.insert(kept_.end(), other.kept_.begin(), other.kept_.end());
+@@ -3415,6 +3749,7 @@
+         }
+         open_->dual = false;
+     }
++    bool gmemEncoded = false;
+     if (open_->gmem && open_->bodies.size() != 0) {
+         Piece ib;
+         std::string why;
+@@ -3459,13 +3794,9 @@
+             if (!cleared && (every || !(la == LoadAction::kDontCare && inside))) load |= 1u << i;
+             if ((every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn)) store |= 1u << i;
+         }
+-        // Binned only with the grid's corner at the window's: the hardware bins the binning pass's primitives on a grid from
+-        // the window's corner, and a pass tiled over its render area alone (gmemTiles: the corner at the area's, aligned
+-        // down) would give each tile the visibility of a bin somewhere else on the screen -- on the phone the low-battery
+-        // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
+-        // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
++        // Binned only with the grid's corner at the window's and within A610 VSC limits (<= 16 pipes, <= 32 bins/pipe).
+         uint64_t vsc = 0;
+-        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
++        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0 && render::gmemCanBin(plan)) {
+             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
+             if (v == nullptr) {
+                 retirePass();
+@@ -3481,9 +3812,12 @@
+         // than 2^20 words, which one IB2 ran modulo 2^20)
+         std::vector<std::pair<uint64_t, uint32_t>> bodies;
+         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
+-        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, open_->options, load, store, open_->read != 0,
++        render::Options gmemOpts = open_->options;
++        gmemOpts.fastSync = !strictSync_;
++        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOpts, load, store, open_->read != 0,
+                            open_->clears, open_->clearWords, vsc);
+         appendStream(stream_, tiles);
++        gmemEncoded = true;
+         counts_.gmemPasses++;
+         if (vsc != 0) counts_.binnedPasses++;
+         counts_.tiles += plan.tiles();
+@@ -3495,9 +3829,14 @@
+             profiled_.back().touched = uint8_t(open_->written | open_->read);
+         }
+     }
+-    pm4::Stream tail;
+-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+-    appendStream(stream_, tail);
++    if (!gmemEncoded || strictSync_) {
++        pm4::Stream tail;
++        render::Options tailOpts = open_->options;
++        tailOpts.fastSync = !strictSync_;
++        tailOpts.tailCacheFlush = open_->options.tailCacheFlush && (strictSync_ || open_->wroteStorage);
++        render::encodeEnd(tail, open_->pass, open_->table, tailOpts);
++        appendStream(stream_, tail);
++    }
+     stampEnd();
+     retirePass();
+ }
+@@ -3541,9 +3880,19 @@
+         return fail(std::string("no memory for the pass's table: ") + why);
+     }
+     pm4::Stream added;
+-    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, options)) {
++    const uint8_t wantedCcu = options.ccuConcurrentResolve ? 2u : 1u;
++    render::Options clearOpts = options;
++    if (!strictSync_) {
++        clearOpts.batchStart = options.batchStart && !hwInited_;
++        clearOpts.ccuCntl = options.ccuCntl && ccuMode_ != wantedCcu;
++        clearOpts.fastSync = true;
++        clearOpts.tailCacheFlush = false;
++    }
++    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, clearOpts)) {
+         return refuseWork(why);
+     }
++    if (options.batchStart) hwInited_ = true;
++    if (options.ccuCntl) ccuMode_ = wantedCcu;
+     counts_.clears++;
+     {
+         const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
+diff --git a/src/texture.cpp b/src/texture.cpp
+--- a/src/texture.cpp
++++ b/src/texture.cpp
+@@ -1334,7 +1334,7 @@
+     }
+     // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+     // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
+-    auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
++    auto filter = [](uint32_t m) { return m == 2 ? (a6xx::kHasTexFilterCubic ? A6XX_TEX_CUBIC : A6XX_TEX_LINEAR) : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
+     f.min = filter(d.minFilter);
+     f.mag = filter(d.magFilter);
+     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
 diff --git a/tools/probe.cpp b/tools/probe.cpp
 --- a/tools/probe.cpp
 +++ b/tools/probe.cpp
