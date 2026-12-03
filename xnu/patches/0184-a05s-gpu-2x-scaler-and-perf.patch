@@ -1,0 +1,529 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -81,6 +81,9 @@
+ void RedwoodGPUStart(void);
+ void RedwoodGPUStop(void);
+ void SpesGPUFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
++bool RedwoodGPUScaleBlit(uint64_t srcPhys, uint32_t srcW, uint32_t srcH, uint32_t srcBpr,
++    uint32_t srcX, uint32_t srcY, uint32_t cropW, uint32_t cropH,
++    uint64_t dstPhys, uint32_t dstW, uint32_t dstH, uint32_t dstBpr);
+ }
+ 
+ /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
+@@ -302,6 +305,342 @@
+ 		IOLockUnlock(gGPULock);
+ 	}
+ 	return done;
++}
++
++/*
++ * Hardware 2D bilinear upscale on Adreno 610's RB_2D engine (CP_BLIT BLIT_OP_SCALE), used by
++ * AppleCLCD::scalePresent() to scale @2x 750x1624 BGRA scanout surfaces (centered 720x1600 crop)
++ * onto 1080x2400 panel double-buffer slots in ~1-1.5 ms instead of ~20 ms on the CPU.
++ *
++ * Register sequence and field encodings match Mesa 25.0.7 Turnip (tu_clear_blit.cc r2d_*) and
++ * HakiosMetal's verified A610 encodeBlit() (FMT6_8_8_8_8_UNORM = 48, WXYZ = 1, R2D_UNORM8 = 16,
++ * FILTER = 1, RB_CCU_CNTL = 0x01000001 sysmem). Both srcPhys and dstPhys are cached in non-cacheable
++ * SMMU mappings so subsequent frames incur zero page-table writes or TLB invalidations.
++ */
++#define GPU_SCALE_MAP_MAX       16
++
++struct gpu_scale_map {
++	uint64_t phys;
++	uint64_t size;
++	uint64_t gva;
++	bool     ro;
++	uint32_t lastUse;
++};
++
++static IOBufferMemoryDescriptor * gScaleIbMem;
++static uint32_t * gScaleIbCpu;
++static uint64_t gScaleIbGva;
++static uint32_t gScaleSeq;
++static uint32_t gScaleLastFence;
++static uint32_t gScaleErrors;
++static struct gpu_scale_map gScaleMaps[GPU_SCALE_MAP_MAX];
++static uint32_t gScaleUseTick;
++
++static inline uint32_t
++gpuPm4OddParity(uint32_t v)
++{
++	v ^= v >> 16;
++	v ^= v >> 8;
++	v ^= v >> 4;
++	v &= 0xfu;
++	return (~0x6996u >> v) & 1u;
++}
++
++static inline uint32_t
++gpuPm4Pkt4(uint32_t reg, uint32_t cnt)
++{
++	return 0x40000000u | (cnt & 0x7fu) | (gpuPm4OddParity(cnt & 0x7fu) << 7) |
++	    ((reg & 0x7ffffu) << 8) | (gpuPm4OddParity(reg & 0x7ffffu) << 27);
++}
++
++static inline uint32_t
++gpuPm4Pkt7(uint32_t op, uint32_t cnt)
++{
++	return 0x70000000u | (cnt & 0x3fffu) | (gpuPm4OddParity(cnt & 0x3fffu) << 15) |
++	    ((op & 0x7fu) << 16) | (gpuPm4OddParity(op & 0x7fu) << 23);
++}
++
++static inline void
++gpuEmitReg(uint32_t * ib, uint32_t * n, uint32_t reg, uint32_t val)
++{
++	ib[(*n)++] = gpuPm4Pkt4(reg, 1u);
++	ib[(*n)++] = val;
++}
++
++static inline void
++gpuEmitPkt7_1(uint32_t * ib, uint32_t * n, uint32_t op, uint32_t w0)
++{
++	ib[(*n)++] = gpuPm4Pkt7(op, 1u);
++	ib[(*n)++] = w0;
++}
++
++/* With gGPULock held and no prior scale blit in flight. */
++static uint64_t
++gpuScaleMapPhys(uint64_t phys, uint64_t size, bool ro, uint64_t keepPhys)
++{
++	struct gpu_scale_map * freeSlot = NULL;
++	struct gpu_scale_map * victim = NULL;
++
++	for (uint32_t i = 0; i < GPU_SCALE_MAP_MAX; i++) {
++		struct gpu_scale_map * m = &gScaleMaps[i];
++		if (m->gva != 0 && m->phys == phys && m->size >= size && (!m->ro || ro)) {
++			m->lastUse = ++gScaleUseTick;
++			return m->gva;
++		}
++		if (m->gva == 0) {
++			if (freeSlot == NULL) {
++				freeSlot = m;
++			}
++		} else if (m->phys != keepPhys && (victim == NULL || m->lastUse < victim->lastUse)) {
++			victim = m;
++		}
++	}
++	struct gpu_scale_map * slot = freeSlot;
++	if (slot == NULL) {
++		if (victim == NULL) {
++			return 0;
++		}
++		if (!redwood_gpu_unmap(victim->gva, victim->size)) {
++			return 0;
++		}
++		redwood_gpu_address_free(victim->gva, victim->size);
++		bzero(victim, sizeof(*victim));
++		slot = victim;
++	}
++	uint64_t gva = redwood_gpu_address(size);
++	if (gva == 0) {
++		return 0;
++	}
++	bool mapped = redwood_gpu_map_range(gva, phys, size, ro, false);
++	mapped = redwood_gpu_mapped() && mapped;
++	if (!mapped) {
++		if (redwood_gpu_unmap(gva, size)) {
++			redwood_gpu_address_free(gva, size);
++		}
++		return 0;
++	}
++	slot->phys = phys;
++	slot->size = size;
++	slot->gva = gva;
++	slot->ro = ro;
++	slot->lastUse = ++gScaleUseTick;
++	return gva;
++}
++
++bool
++RedwoodGPUScaleBlit(uint64_t srcPhys, uint32_t srcW, uint32_t srcH, uint32_t srcBpr,
++    uint32_t srcX, uint32_t srcY, uint32_t cropW, uint32_t cropH,
++    uint64_t dstPhys, uint32_t dstW, uint32_t dstH, uint32_t dstBpr)
++{
++	if (gGPULock == NULL || !redwood_gpu_ready() || gGPUReported) {
++		return false;
++	}
++	if (srcPhys == 0 || dstPhys == 0 || (srcPhys & 4095u) != 0 || (dstPhys & 4095u) != 0) {
++		return false;
++	}
++	if (srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0 || cropW == 0 || cropH == 0 ||
++	    srcW > 16384u || srcH > 16384u || dstW > 16384u || dstH > 16384u ||
++	    srcX + cropW > srcW || srcY + cropH > srcH) {
++		return false;
++	}
++	if ((srcBpr & 63u) != 0 || (dstBpr & 63u) != 0 ||
++	    srcBpr < srcW * 4u || dstBpr < dstW * 4u) {
++		return false;
++	}
++
++	/* Lazily allocate our single WC IB+timestamp page outside gGPULock. */
++	IOBufferMemoryDescriptor * newIb = NULL;
++	if (gScaleIbGva == 0) {
++		newIb = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, PAGE_SIZE, PAGE_SIZE);
++		if (newIb == NULL) {
++			return false;
++		}
++	}
++
++	IOLockLock(gGPULock);
++	if (!redwood_gpu_ready() || gGPUReported) {
++		IOLockUnlock(gGPULock);
++		OSSafeReleaseNULL(newIb);
++		return false;
++	}
++	if (gScaleIbGva == 0) {
++		uint64_t gva = redwood_gpu_address(PAGE_SIZE);
++		bool mapped = (gva != 0);
++		for (uint64_t off = 0; off < PAGE_SIZE && mapped; ) {
++			IOByteCount len = 0;
++			addr64_t pa = newIb->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++			uint64_t seg = MIN((uint64_t)len, (uint64_t)PAGE_SIZE - off) & ~4095ull;
++			if (pa == 0 || (pa & 4095u) != 0 || seg == 0) {
++				mapped = false;
++				break;
++			}
++			mapped = redwood_gpu_map_range(gva + off, pa, seg, false, false);
++			off += seg;
++		}
++		mapped = redwood_gpu_mapped() && mapped;
++		if (!mapped) {
++			if (gva != 0 && redwood_gpu_unmap(gva, PAGE_SIZE)) {
++				redwood_gpu_address_free(gva, PAGE_SIZE);
++			}
++			IOLockUnlock(gGPULock);
++			OSSafeReleaseNULL(newIb);
++			if (gScaleErrors++ < 4) {
++				IOLog("RedwoodGPU: @2x scale blit failed to map IB page\n");
++			}
++			return false;
++		}
++		gScaleIbMem = newIb;
++		gScaleIbCpu = (uint32_t *)newIb->getBytesNoCopy();
++		gScaleIbGva = gva;
++		newIb = NULL;
++	} else if (newIb != NULL) {
++		IOLockUnlock(gGPULock);
++		OSSafeReleaseNULL(newIb);
++		IOLockLock(gGPULock);
++		if (!redwood_gpu_ready() || gGPUReported) {
++			IOLockUnlock(gGPULock);
++			return false;
++		}
++	}
++
++	if (gScaleLastFence != 0 && !gpuWait(gScaleLastFence, 200)) {
++		IOLockUnlock(gGPULock);
++		return false;
++	}
++
++	uint64_t srcSize = round_page_64((uint64_t)srcH * srcBpr);
++	uint64_t dstSize = round_page_64((uint64_t)dstH * dstBpr);
++	uint64_t srcGva = gpuScaleMapPhys(srcPhys, srcSize, true, dstPhys);
++	uint64_t dstGva = srcGva != 0 ? gpuScaleMapPhys(dstPhys, dstSize, false, srcPhys) : 0;
++	if (srcGva == 0 || dstGva == 0) {
++		IOLockUnlock(gGPULock);
++		if (gScaleErrors++ < 4) {
++			IOLog("RedwoodGPU: @2x scale blit failed to map src=%#llx dst=%#llx\n", srcPhys, dstPhys);
++		}
++		return false;
++	}
++
++	uint32_t seq = ++gScaleSeq;
++	if (seq == 0) {
++		seq = ++gScaleSeq;
++	}
++	uint64_t tsGva = gScaleIbGva + 0x800u;
++	*(volatile uint32_t *)((uint8_t *)gScaleIbCpu + 0x800u) = 0;
++
++	uint32_t * ib = gScaleIbCpu;
++	uint32_t n = 0;
++	uint32_t dstBr = ((dstW - 1u) & 0x3fffu) | (((dstH - 1u) & 0x3fffu) << 16);
++
++	/* 1. Sync & invalidate before configuring sysmem 2D pass */
++	gpuEmitPkt7_1(ib, &n, 0x63u /* CP_SET_MODE */, 0u);
++	gpuEmitPkt7_1(ib, &n, 0x46u /* CP_EVENT_WRITE */, 25u /* PC_CCU_INVALIDATE_COLOR */);
++	gpuEmitPkt7_1(ib, &n, 0x46u /* CP_EVENT_WRITE */, 49u /* CACHE_INVALIDATE */);
++	ib[n++] = gpuPm4Pkt7(0x26u /* CP_WAIT_FOR_IDLE */, 0u);
++
++	/* 2. A610 sysmem RB/TP/UCHE static regs + RB_CCU_CNTL (post-WFI) */
++	gpuEmitReg(ib, &n, 0x8e04u /* RB_DBG_ECO_CNTL */, 0x04100000u);
++	gpuEmitReg(ib, &n, 0x8e01u /* RB_UNKNOWN_8E01 */, 0x00000001u);
++	gpuEmitReg(ib, &n, 0x0e12u /* UCHE_UNKNOWN_0E12 */, 0x10000000u);
++	gpuEmitReg(ib, &n, 0x0e19u /* UCHE_CLIENT_PF */, 0x00000004u);
++	gpuEmitReg(ib, &n, 0xb605u /* TPL1_UNKNOWN_B605 */, 0x00000044u);
++	gpuEmitReg(ib, &n, 0xb309u /* SP_TP_MODE_CNTL */, 0x000000a2u);
++	gpuEmitReg(ib, &n, 0x80a0u /* GRAS_SC_CNTL */, 0x00000002u);
++	gpuEmitReg(ib, &n, 0x8e07u /* RB_CCU_CNTL */, 0x01000001u);
++
++	/* 3. Sysmem pass begin */
++	ib[n++] = gpuPm4Pkt4(0x80f0u /* GRAS_SC_WINDOW_SCISSOR_TL..BR */, 2u);
++	ib[n++] = 0u;
++	ib[n++] = dstBr;
++	ib[n++] = gpuPm4Pkt4(0x840au /* GRAS_2D_RESOLVE_CNTL_1..2 */, 2u);
++	ib[n++] = 0u;
++	ib[n++] = dstBr;
++	gpuEmitReg(ib, &n, 0x8890u /* RB_WINDOW_OFFSET */, 0u);
++	gpuEmitReg(ib, &n, 0x88d4u /* RB_WINDOW_OFFSET2 */, 0u);
++	gpuEmitReg(ib, &n, 0xb4d1u /* SP_WINDOW_OFFSET */, 0u);
++	gpuEmitReg(ib, &n, 0xb307u /* SP_TP_WINDOW_OFFSET */, 0u);
++	gpuEmitReg(ib, &n, 0x80a1u /* GRAS_BIN_CONTROL */, 0x00e00000u);
++	gpuEmitReg(ib, &n, 0x8800u /* RB_BIN_CONTROL */, 0x00e00000u);
++	gpuEmitReg(ib, &n, 0x88d3u /* RB_BIN_CONTROL2 */, 0u);
++	gpuEmitPkt7_1(ib, &n, 0x65u /* CP_SET_MARKER */, 1u /* RM6_DIRECT_RENDER */);
++	gpuEmitPkt7_1(ib, &n, 0x1du /* CP_SKIP_IB2_ENABLE_GLOBAL */, 0u);
++	gpuEmitPkt7_1(ib, &n, 0x64u /* CP_SET_VISIBILITY_OVERRIDE */, 1u);
++	gpuEmitPkt7_1(ib, &n, 0x63u /* CP_SET_MODE */, 0u);
++
++	/* 4. RB_2D linear BGRA8 -> BGRA8 bilinear scaled blit */
++	gpuEmitReg(ib, &n, 0x8c01u /* RB_2D_UNKNOWN_8C01 */, 0u);
++	gpuEmitReg(ib, &n, 0x8c00u /* RB_2D_BLIT_CNTL */, 0x10f03000u);
++	gpuEmitReg(ib, &n, 0x8400u /* GRAS_2D_BLIT_CNTL */, 0x10f03000u);
++	gpuEmitReg(ib, &n, 0xacc0u /* SP_2D_DST_FORMAT */, 0x0000f180u);
++
++	ib[n++] = gpuPm4Pkt4(0x8401u /* GRAS_2D_SRC_TL_X..GRAS_2D_DST_BR */, 6u);
++	ib[n++] = (srcX << 8) & 0x01ffff00u;
++	ib[n++] = ((srcX + cropW - 1u) << 8) & 0x01ffff00u;
++	ib[n++] = (srcY << 8) & 0x01ffff00u;
++	ib[n++] = ((srcY + cropH - 1u) << 8) & 0x01ffff00u;
++	ib[n++] = 0u;
++	ib[n++] = dstBr;
++
++	ib[n++] = gpuPm4Pkt4(0xb4c0u /* SP_PS_2D_SRC_INFO..PITCH */, 5u);
++	ib[n++] = 0x00510430u; /* FMT6_8_8_8_8_UNORM | LINEAR | WXYZ | FILTER | UNK20 | UNK22 */
++	ib[n++] = (srcW & 0x7fffu) | ((srcH & 0x7fffu) << 15);
++	ib[n++] = (uint32_t)srcGva;
++	ib[n++] = (uint32_t)(srcGva >> 32);
++	ib[n++] = ((srcBpr >> 6) << 9) & 0x00fffe00u;
++
++	ib[n++] = gpuPm4Pkt4(0xb4cau /* SP_PS_2D_SRC_FLAGS..PITCH */, 3u);
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++
++	ib[n++] = gpuPm4Pkt4(0x8c17u /* RB_2D_DST_INFO..PITCH */, 4u);
++	ib[n++] = 0x00000430u; /* FMT6_8_8_8_8_UNORM | LINEAR | WXYZ */
++	ib[n++] = (uint32_t)dstGva;
++	ib[n++] = (uint32_t)(dstGva >> 32);
++	ib[n++] = (dstBpr >> 6) & 0xffffu;
++
++	ib[n++] = gpuPm4Pkt4(0x8c20u /* RB_2D_DST_FLAGS..PITCH */, 3u);
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++
++	gpuEmitPkt7_1(ib, &n, 0x2cu /* CP_BLIT */, 3u /* BLIT_OP_SCALE */);
++
++	/* 5. Flush Color CCU to DRAM and wait before MDSS VIG0 scans the slot */
++	ib[n++] = gpuPm4Pkt7(0x46u /* CP_EVENT_WRITE */, 4u);
++	ib[n++] = 29u /* PC_CCU_FLUSH_COLOR_TS (no TIMESTAMP bit) */;
++	ib[n++] = (uint32_t)tsGva;
++	ib[n++] = (uint32_t)(tsGva >> 32);
++	ib[n++] = seq;
++
++	ib[n++] = gpuPm4Pkt7(0x3cu /* CP_WAIT_REG_MEM */, 6u);
++	ib[n++] = 0x13u /* WRITE_EQ | POLL_MEMORY */;
++	ib[n++] = (uint32_t)tsGva;
++	ib[n++] = (uint32_t)(tsGva >> 32);
++	ib[n++] = seq;
++	ib[n++] = 0xffffffffu;
++	ib[n++] = 16u;
++
++	gpuEmitPkt7_1(ib, &n, 0x46u /* CP_EVENT_WRITE */, 25u /* PC_CCU_INVALIDATE_COLOR */);
++	gpuEmitPkt7_1(ib, &n, 0x46u /* CP_EVENT_WRITE */, 49u /* CACHE_INVALIDATE */);
++	ib[n++] = gpuPm4Pkt7(0x26u /* CP_WAIT_FOR_IDLE */, 0u);
++
++	redwood_gpu_to_memory(gScaleIbCpu, 0x840u);
++	uint32_t fence = redwood_gpu_submit(&gScaleIbGva, &n, 1u);
++	if (fence == 0) {
++		IOLockUnlock(gGPULock);
++		if (gScaleErrors++ < 4) {
++			IOLog("RedwoodGPU: @2x scale blit submit failed\n");
++		}
++		return false;
++	}
++	gScaleLastFence = fence;
++	bool ok = gpuWait(fence, 200);
++	if (!ok && gScaleErrors++ < 4) {
++		IOLog("RedwoodGPU: @2x scale blit fence %u timed out\n", fence);
++	}
++	IOLockUnlock(gGPULock);
++	return ok;
+ }
+ 
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,9 @@
+ extern "C" uint32_t redwood_gpu_last(void);
+ extern "C" uint32_t redwood_gpu_completed(void);
+ extern "C" void redwood_gpu_ring(uint32_t *rptr, uint32_t *tail);
++extern "C" bool RedwoodGPUScaleBlit(uint64_t srcPhys, uint32_t srcW, uint32_t srcH, uint32_t srcBpr,
++    uint32_t srcX, uint32_t srcY, uint32_t cropW, uint32_t cropH,
++    uint64_t dstPhys, uint32_t dstW, uint32_t dstH, uint32_t dstBpr);
+ extern "C" void spes_modem_init(void);  /* iokit/Kernel/arm/SpesModem.cpp (boot-arg modem=1) */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+@@ -199,6 +202,8 @@
+ 	IOMemoryMap  *fScaleMap[2];
+ 	uintptr_t     fScaleVA[2];
+ 	uint64_t      fScalePhys[2];
++	uint32_t      fScaleRowBytes;
++	bool          fGpuScale;
+ 	uint32_t      fScaleFlip;
+ 	uint32_t      fScaleStagedFrame;
+ 	bool          fScaleHasStaged;
+@@ -402,8 +407,15 @@
+ 		IOLog("SWEET FB: MDP VIG0 src %#x stride %#x (panel %#llx, %u bytes a row): direct scanout %s\n",
+ 		    fBootSrc, fBootStride, fPhys, fRowBytes, fDirect ? "on" : "off");
+ 		if (fDirect) {
+-			/* @2x scales in CPU from cached screen surfaces into VIG0 double-buffer slots 9..10. */
+-			if (fScale != 2) {
++			uint32_t gpuScale = a05s_is_platform() ? 1u : 0u;
++			(void)PE_parse_boot_argn("sweetfb_gpuscale", &gpuScale, sizeof(gpuScale));
++			fGpuScale = (gpuScale != 0);
++			/*
++			 * @2x with GPU scaling places screen surfaces in contiguous WC scanout slots so
++			 * RedwoodGPU skips the 4.88 MB CPU cache flush per submission and Adreno RB_2D
++			 * scales straight from scanoutPhys. sweetfb_gpuscale=0 keeps them CPU-cached.
++			 */
++			if (fScale != 2 || fGpuScale) {
+ 				sweet_scanout_set_geometry(fLogicalW, fLogicalH);
+ 			}
+ 			/*
+@@ -424,18 +436,22 @@
+ 				}
+ 				__asm__ volatile ("dsb sy" ::: "memory");
+ 			}
+-			if (fScale == 2 && (uint64_t)fRowBytes * fHeight <= SWEET_SCANOUT_SLOT) {
++			if (fScale == 2) {
++				/* 64-byte aligned stride (1080*4=4320 -> 4352) for Adreno RB_2D_DST_PITCH & MDP VIG0. */
++				fScaleRowBytes = (fRowBytes + 63u) & ~63u;
++			}
++			if (fScale == 2 && (uint64_t)fScaleRowBytes * fHeight <= SWEET_SCANOUT_SLOT) {
+ 				static const uint32_t slots[2] = { SWEET_SCANOUT_SCALE0, SWEET_SCANOUT_SCALE1 };
+ 				for (unsigned i = 0; i < 2; i++) {
+ 					uint64_t pa = sweet_scanout_base() + (uint64_t)slots[i] * SWEET_SCANOUT_SLOT;
+ 					IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(pa,
+-					    (uint64_t)fRowBytes * fHeight, kIODirectionInOut);
++					    (uint64_t)fScaleRowBytes * fHeight, kIODirectionInOut);
+ 					fScaleMap[i] = smd != NULL ? smd->map(kIOMapWriteCombineCache) : NULL;
+ 					OSSafeReleaseNULL(smd);
+ 					if (fScaleMap[i] != NULL) {
+ 						fScaleVA[i] = (uintptr_t)fScaleMap[i]->getVirtualAddress();
+ 						fScalePhys[i] = pa;
+-						bzero((void *)fScaleVA[i], (size_t)fRowBytes * fHeight);
++						bzero((void *)fScaleVA[i], (size_t)fScaleRowBytes * fHeight);
+ 					}
+ 				}
+ 				__asm__ volatile ("dsb sy" ::: "memory");
+@@ -455,8 +471,8 @@
+ 						}
+ 					}
+ 				}
+-				IOLog("SWEET FB: @2x 3:2 bilinear scaler ready (%ux%u -> %ux%u, double-buf=%d, helpers=%u)\n",
+-				    fLogicalW, fLogicalH, fWidth, fHeight,
++				IOLog("SWEET FB: @2x 3:2 bilinear scaler ready (%ux%u -> %ux%u, stride=%u, gpu=%d, double-buf=%d, helpers=%u)\n",
++				    fLogicalW, fLogicalH, fWidth, fHeight, fScaleRowBytes, fGpuScale ? 1 : 0,
+ 				    fScalePhys[0] != 0 && fScalePhys[1] != 0, fScaleHelpers);
+ 			}
+ 		}
+@@ -1482,6 +1498,7 @@
+ 	uint32_t idx = fScaleFlip & 1u;
+ 	uint8_t *dst = useDoubleBuf ? (uint8_t *)fScaleVA[idx] : (uint8_t *)fPixels;
+ 	uint64_t dstPhys = useDoubleBuf ? fScalePhys[idx] : fBootSrc;
++	uint32_t dstBpr = useDoubleBuf ? fScaleRowBytes : fRowBytes;
+ 	if (dst == NULL) {
+ 		return false;
+ 	}
+@@ -1495,36 +1512,53 @@
+ 		}
+ 	}
+ 	uint64_t scaleStart = mach_absolute_time();
+-	fScaleSrc = (const uint8_t *)(srcVA + s->offset);
+-	fScaleSrcBpr = s->bytesPerRow;
+-	fScaleNeedsInv = (s->mapCache != kIOMapWriteCombineCache);
+-	fScaleDst = dst;
+-	fScaleDstBpr = fRowBytes;
+-
+ 	uint32_t workers = (fScaleLock != NULL && fScaleHelpers > 0) ? fScaleHelpers + 1 : 1;
+-	if (workers > 1) {
+-		IOLockLock(fScaleLock);
+-		fScaleBusy = fScaleHelpers;
+-		fScaleGen++;
+-		IOLockWakeup(fScaleLock, &fScaleGen, false);
+-		IOLockUnlock(fScaleLock);
+-		scaleBand(0, 0, 800u / workers);
+-		IOLockLock(fScaleLock);
+-		while (fScaleBusy != 0) {
+-			IOLockSleep(fScaleLock, &fScaleBusy, THREAD_UNINT);
+-		}
+-		IOLockUnlock(fScaleLock);
+-	} else {
+-		scaleBand(0, 0, 800u);
+-	}
+-	__asm__ volatile ("dsb sy" ::: "memory");
++	bool usedGpu = false;
++	if (fGpuScale && useDoubleBuf && s->scanoutPhys != 0 && s->offset == 0 &&
++	    (s->bytesPerRow & 63u) == 0 && (dstBpr & 63u) == 0) {
++		if (s->mapCache != kIOMapWriteCombineCache) {
++			uintptr_t start = srcVA & ~(uintptr_t)63;
++			uintptr_t end = srcVA + (uint64_t)s->height * s->bytesPerRow;
++			for (uintptr_t line = start; line < end; line += 64) {
++				__asm__ volatile ("dc cvac, %0" : : "r" (line));
++			}
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		usedGpu = RedwoodGPUScaleBlit(s->scanoutPhys, s->width, s->height, s->bytesPerRow,
++		    (uint32_t)fOffX, (uint32_t)fOffY, 720u, 1600u,
++		    dstPhys, fWidth, fHeight, dstBpr);
++	}
++	if (!usedGpu) {
++		fScaleSrc = (const uint8_t *)(srcVA + s->offset);
++		fScaleSrcBpr = s->bytesPerRow;
++		fScaleNeedsInv = (s->mapCache != kIOMapWriteCombineCache);
++		fScaleDst = dst;
++		fScaleDstBpr = dstBpr;
++
++		if (workers > 1) {
++			IOLockLock(fScaleLock);
++			fScaleBusy = fScaleHelpers;
++			fScaleGen++;
++			IOLockWakeup(fScaleLock, &fScaleGen, false);
++			IOLockUnlock(fScaleLock);
++			scaleBand(0, 0, 800u / workers);
++			IOLockLock(fScaleLock);
++			while (fScaleBusy != 0) {
++				IOLockSleep(fScaleLock, &fScaleBusy, THREAD_UNINT);
++			}
++			IOLockUnlock(fScaleLock);
++		} else {
++			scaleBand(0, 0, 800u);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	uint64_t scaleNs = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - scaleStart, &scaleNs);
+ 
+ 	IOLockLock(fLock);
+ 	if (!fPowerOff) {
+ 		if (useDoubleBuf) {
+-			scanFrom(dstPhys, fRowBytes, NULL);
++			scanFrom(dstPhys, dstBpr, NULL);
+ 			fScaleStagedFrame = fIntf != NULL ? fIntf[SWEET_INTF_FRAME_COUNT / 4] : (uint32_t)fVsyncCount;
+ 			fScaleHasStaged = true;
+ 			fScaleFlip ^= 1u;
+@@ -1535,8 +1569,8 @@
+ 		fScaleCount++;
+ 		if (++fDirectFrames <= 4 || (fDirectFrames % 600) == 0) {
+ 			uint64_t avgUs = fScaleCount ? (fScaleSumNs / fScaleCount) / 1000ull : 0;
+-			IOLog("SWEET FB: @2x frame %u scaled 3:2 from surface %u -> %#llx (avg %llu us, %u workers)\n",
+-			    fDirectFrames, s->id, dstPhys, avgUs, workers);
++			IOLog("SWEET FB: @2x frame %u scaled 3:2 [%s] from surface %u -> %#llx (avg %llu us, %u workers)\n",
++			    fDirectFrames, usedGpu ? "GPU" : "CPU", s->id, dstPhys, avgUs, usedGpu ? 0u : workers);
+ 			if ((fDirectFrames % 600) == 0) {
+ 				fScaleSumNs = 0;
+ 				fScaleCount = 0;
