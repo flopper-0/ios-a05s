@@ -1,0 +1,154 @@
+A05s: Display latency, @2x immediate presenter wake & upscaler optimization, and BIMC DDR vote telemetry.
+
+1. Enable immediate presenter wake (sweetfb_imm) for double-buffered @2x mode (SweetFramebuffer.cpp):
+   - Removes the fScale != 2 exclusion when fScalePhys[0..1] double-buffering is active, eliminating up to
+     a full 11.1 ms vsync stall before 3:2 upscaling starts.
+   - Guards against overwriting the active front buffer if two @2x swaps land in the same vsync via
+     hardware INTF_1 frame counter tracking (fScaleStagedFrame).
+2. Faster 3:2 @2x upscaler & latency telemetry (SweetFramebuffer.cpp):
+   - Unrolls scaleBand() 2 pairs (4 src -> 6 dst pixels) per iteration with L1 prefetching.
+   - Logs rolling average scalePresent() duration in microseconds and worker count every 600 frames.
+3. Tighter direct-scanout latch wakeup (SweetFramebuffer.cpp):
+   - Reduces waitScanoutDone() polling interval from 250 us to 100 us.
+4. Explicit RPM BIMC DDR clock ACK telemetry (bsd/dev/spes_gpu_backend.h):
+   - Logs spes_rpm_kvp("clk2", 0, "KHz", ddr) ACK/FAIL status so perfdump confirms active DDR clock lock.
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -467,7 +467,10 @@
+   */
+  sg.max_freq_mhz=spes_gpu_mhz_active?spes_gpu_mhz_active:300u;
+  uint32_t ddr=st.a05s?2133000u:0u;(void)PE_parse_boot_argn("spesddr_khz",&ddr,sizeof(ddr));
+- if(ddr)(void)spes_rpm_kvp(0,0x326b6c63u /* "clk2" */,0,0x007a484bu /* "KHz" */,ddr);
++ if(ddr){
++  int dr=spes_rpm_kvp(0,0x326b6c63u /* "clk2" */,0,0x007a484bu /* "KHz" */,ddr);
++  printf("SPES GPU: BIMC DDR vote %u kHz -> %s\n",ddr,dr==0?"ACK":"FAIL");
++ }
+  uint32_t cached = 0;
+  (void)PE_parse_boot_argn("spesgpu_cache", &cached, sizeof(cached));
+  sg.cacheable=cached!=0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -200,6 +200,10 @@
+ 	uintptr_t     fScaleVA[2];
+ 	uint64_t      fScalePhys[2];
+ 	uint32_t      fScaleFlip;
++	uint32_t      fScaleStagedFrame;
++	bool          fScaleHasStaged;
++	uint64_t      fScaleSumNs;
++	uint32_t      fScaleCount;
+ 	uint32_t     *fScaleRowBuf[SWEET_FB_SCALE_WORKERS];
+ 	IOLock       *fScaleLock;
+ 	uint32_t      fScaleGen;
+@@ -1126,10 +1130,11 @@
+ 	}
+ 	/*
+ 	 * Immediate presenter wake on direct-scanout swap (sweetfb_imm=0/1). Enabled by default
+-	 * when fScanSync protects VIG0's active scanout surface via IOSurface useCount and
+-	 * hardware INTF_1 latch tracking, cutting up to one full vsync of display latency.
++	 * when fScanSync protects VIG0's active scanout surface (and on @2x when double-buffered
++	 * scanout buffers fScalePhys[0..1] are active), cutting up to one full vsync (11.1 ms)
++	 * of display latency before presentation / @2x scaling begins.
+ 	 */
+-	if (fDirect && fFlushTicks == 1 && fScale != 2) {
++	if (fDirect && fFlushTicks == 1 && (fScale != 2 || (fScalePhys[0] != 0 && fScalePhys[1] != 0))) {
+ 		static int imm = -1;
+ 		if (imm < 0) {
+ 			uint32_t v = fScanSync ? 1u : 0u;
+@@ -1375,20 +1380,23 @@
+ 			uint32_t *d0 = buf;
+ 			uint32_t *d1 = buf + 1080;
+ 			uint32_t *d2 = buf + 2160;
+-			for (uint32_t sx = 0, dx = 0; sx < 720; sx += 2, dx += 3) {
+-				uint32_t a0 = r0[sx], a1 = r0[sx + 1];
+-				uint32_t b0 = r1[sx], b1 = r1[sx + 1];
+-				uint32_t aM = sweet_avg32(a0, a1);
+-				uint32_t bM = sweet_avg32(b0, b1);
+-				d0[dx] = a0;
+-				d0[dx + 1] = aM;
+-				d0[dx + 2] = a1;
+-				d1[dx] = sweet_avg32(a0, b0);
+-				d1[dx + 1] = sweet_avg32(aM, bM);
++			for (uint32_t sx = 0, dx = 0; sx < 720; sx += 4, dx += 6) {
++				__builtin_prefetch(r0 + sx + 16, 0, 0);
++				__builtin_prefetch(r1 + sx + 16, 0, 0);
++				uint32_t a0 = r0[sx],     a1 = r0[sx + 1], a2 = r0[sx + 2], a3 = r0[sx + 3];
++				uint32_t b0 = r1[sx],     b1 = r1[sx + 1], b2 = r1[sx + 2], b3 = r1[sx + 3];
++				uint32_t aM0 = sweet_avg32(a0, a1), bM0 = sweet_avg32(b0, b1);
++				uint32_t aM1 = sweet_avg32(a2, a3), bM1 = sweet_avg32(b2, b3);
++				d0[dx]     = a0;  d0[dx + 1] = aM0; d0[dx + 2] = a1;
++				d0[dx + 3] = a2;  d0[dx + 4] = aM1; d0[dx + 5] = a3;
++				d1[dx]     = sweet_avg32(a0, b0);
++				d1[dx + 1] = sweet_avg32(aM0, bM0);
+ 				d1[dx + 2] = sweet_avg32(a1, b1);
+-				d2[dx] = b0;
+-				d2[dx + 1] = bM;
+-				d2[dx + 2] = b1;
++				d1[dx + 3] = sweet_avg32(a2, b2);
++				d1[dx + 4] = sweet_avg32(aM1, bM1);
++				d1[dx + 5] = sweet_avg32(a3, b3);
++				d2[dx]     = b0;  d2[dx + 1] = bM0; d2[dx + 2] = b1;
++				d2[dx + 3] = b2;  d2[dx + 4] = bM1; d2[dx + 5] = b3;
+ 			}
+ 			uint32_t dy = pair * 3;
+ 			memcpy(dstBase + (uint64_t)dy * dstBpr, d0, 1080 * 4);
+@@ -1477,6 +1485,16 @@
+ 	if (dst == NULL) {
+ 		return false;
+ 	}
++	/* Under immediate presenter wake, if two @2x swaps arrive within the same vsync, wait for VIG0 to
++	 * latch the staged buffer before overwriting the previously active front buffer (tear-free). */
++	if (useDoubleBuf && fIntf != NULL && fScaleHasStaged && fIntf[SWEET_INTF_FRAME_COUNT / 4] == fScaleStagedFrame) {
++		uint64_t wb = mach_absolute_time(), wl;
++		nanoseconds_to_absolutetime(15ull * NSEC_PER_MSEC, &wl);
++		while (!fPowerOff && fIntf[SWEET_INTF_FRAME_COUNT / 4] == fScaleStagedFrame && mach_absolute_time() - wb < wl) {
++			delay_for_interval(100, NSEC_PER_USEC);
++		}
++	}
++	uint64_t scaleStart = mach_absolute_time();
+ 	fScaleSrc = (const uint8_t *)(srcVA + s->offset);
+ 	fScaleSrcBpr = s->bytesPerRow;
+ 	fScaleNeedsInv = (s->mapCache != kIOMapWriteCombineCache);
+@@ -1500,18 +1518,29 @@
+ 		scaleBand(0, 0, 800u);
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	uint64_t scaleNs = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - scaleStart, &scaleNs);
+ 
+ 	IOLockLock(fLock);
+ 	if (!fPowerOff) {
+ 		if (useDoubleBuf) {
+ 			scanFrom(dstPhys, fRowBytes, NULL);
++			fScaleStagedFrame = fIntf != NULL ? fIntf[SWEET_INTF_FRAME_COUNT / 4] : (uint32_t)fVsyncCount;
++			fScaleHasStaged = true;
+ 			fScaleFlip ^= 1u;
+ 		} else if (fDirect && fScanPhys != fBootSrc) {
+ 			scanFrom(fBootSrc, fBootStride, NULL);
+ 		}
++		fScaleSumNs += scaleNs;
++		fScaleCount++;
+ 		if (++fDirectFrames <= 4 || (fDirectFrames % 600) == 0) {
+-			IOLog("SWEET FB: @2x frame %u scaled 3:2 from surface %u -> %#llx\n",
+-			    fDirectFrames, s->id, dstPhys);
++			uint64_t avgUs = fScaleCount ? (fScaleSumNs / fScaleCount) / 1000ull : 0;
++			IOLog("SWEET FB: @2x frame %u scaled 3:2 from surface %u -> %#llx (avg %llu us, %u workers)\n",
++			    fDirectFrames, s->id, dstPhys, avgUs, workers);
++			if ((fDirectFrames % 600) == 0) {
++				fScaleSumNs = 0;
++				fScaleCount = 0;
++			}
+ 		}
+ 	}
+ 	IOLockUnlock(fLock);
+@@ -1654,7 +1683,7 @@
+ 			return;
+ 		}
+ 		waited = true;
+-		delay_for_interval(250, NSEC_PER_USEC);
++		delay_for_interval(100, NSEC_PER_USEC);
+ 	}
+ }
+ 
