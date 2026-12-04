@@ -26,18 +26,46 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  
  class SweetCPU;
  static SweetCPU *sweet_cpus[MAX_CPUS];
-@@ -153,6 +171,10 @@
- 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0x100) {
+@@ -154,8 +172,21 @@
  		panic("SWEET CPU: expected boot MPIDR 0x100 and logical CPU 0, got 0x%x/%u",
  		    topology->boot_cpu->phys_id, topology->boot_cpu->cpu_id);
-+	}
+ 	}
 +	if (a05s_is_platform()) {
 +		a05s_silver0_mbox = (volatile struct a05s_silver0_mbox *)ml_io_map_wcomb(
-+		    A05S_SILVER0_MBOX_PA, 0x1000);
- 	}
++		    A05S_SILVER0_MBOX_PA, 0x4000);
++	}
++	unsigned int started = 0;
  	for (unsigned int i = 0; i < topology->num_cpus; i++) {
  		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
-@@ -258,6 +280,38 @@
++		if (a05s_is_platform() && topology->cpus[i].phys_id == 0x000) {
++			uint64_t magic = a05s_silver0_mbox != NULL ? a05s_silver0_mbox->magic : 0ULL;
++			if (magic != A05S_SILVER0_MBOX_MAGIC) {
++				IOLog("SWEET CPU: skipping cpu=%u (mpidr=0x000): shim mailbox missing (%#llx != %#llx; copy updated shim/shim.c & rebuild recovery.tar for 8 cores)\n",
++				    i, (unsigned long long)magic, (unsigned long long)A05S_SILVER0_MBOX_MAGIC);
++				continue;
++			}
++		}
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+ 		if (kr != KERN_SUCCESS) {
+ 			panic("SWEET CPU: cpu=%u processor_start failed: %d", i, kr);
+@@ -178,6 +209,7 @@
+ 			}
+ 			IOSleep(1);
+ 		}
++		started++;
+ 		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
+ 		    i, topology->cpus[i].phys_id);
+ 	}
+@@ -187,7 +219,7 @@
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+-	    topology->num_cpus, topology->num_cpus);
++	    started, topology->num_cpus);
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -258,6 +290,38 @@
  	__builtin_arm_dsb(DSB_SY);
  	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
  	IOLog("SWEET CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);

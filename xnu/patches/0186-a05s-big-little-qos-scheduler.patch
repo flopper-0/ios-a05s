@@ -1,0 +1,177 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -433,6 +433,9 @@
+ bool system_ecore_only = false;
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++extern bool a05s_is_platform(void);
++static int sched_a05s_silver_pri = 0;
++
+ void
+ sched_init(void)
+ {
+@@ -467,6 +470,21 @@
+ 
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
++	}
++
++	{
++		int silver_pri = a05s_is_platform() ? BASEPRI_DEFAULT : 0;
++		(void)PE_parse_boot_argn("a05s_silver_pri", &silver_pri, sizeof(silver_pri));
++		if (silver_pri < 0) {
++			silver_pri = 0;
++		} else if (silver_pri > BASEPRI_RTQUEUES) {
++			silver_pri = BASEPRI_RTQUEUES;
++		}
++		sched_a05s_silver_pri = silver_pri;
++		if (sched_a05s_silver_pri > 0) {
++			printf("A05S SCHED: QoS big.LITTLE Silver steering enabled (pri < %d -> Silver A53)\n",
++			    sched_a05s_silver_pri);
++		}
+ 	}
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -2121,13 +2139,14 @@
+ 		if (cprocessor->processor_primary != cprocessor) {
+ 			goto smt_balance_exit;
+ 		}
++		integer_t min_pull_pri = (sched_a05s_silver_pri > 0) ? sched_a05s_silver_pri : (MINPRI + 1);
+ 		uint64_t running_secondaries = (cpset->cpu_state_map[PROCESSOR_RUNNING] & ~cpset->primary_map &
+ 		    ~cpset->pending_AST_URGENT_cpu_mask);
+ 		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
+ 			processor_t sprocessor = processor_array[cpuid];
+ 
+ 			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
+-			    sprocessor->current_pri > MINPRI) {
++			    sprocessor->current_pri >= min_pull_pri) {
+ 				highest = sprocessor->current_pri;
+ 				ast_processor = sprocessor;
+ 			}
+@@ -2576,12 +2595,18 @@
+ 				/*
+ 				 * Should this secondary SMT processor attempt to find work? For pset runqueue systems,
+ 				 * we should look for work only under the same conditions that choose_processor()
+-				 * would have assigned work, which is when all primary processors have been assigned work.
++				 * would have assigned work, which is when all primary processors have been assigned work
++				 * (or on A05s big.LITTLE when only background/utility work < sched_a05s_silver_pri is queued).
+ 				 */
+ 				if ((pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0) {
+-					/* There are idle primaries */
+-					idle_reason = 3;
+-					goto idle;
++					bool allow_bg = sched_slow_secondaries && sched_a05s_silver_pri > 0 &&
++					    SCHED(processor_queue_has_priority)(processor, sched_a05s_silver_pri, TRUE) == FALSE &&
++					    SCHED(processor_queue_has_priority)(processor, MINPRI, FALSE) != FALSE;
++					if (!allow_bg) {
++						/* There are idle primaries */
++						idle_reason = 3;
++						goto idle;
++					}
+ 				}
+ 			}
+ 		}
+@@ -2612,8 +2637,12 @@
+ 
+ 		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
+ 		if (needs_smt_rebalance && sched_slow_secondaries) {
+-			/* Slow core of its own: migrate off only when a faster primary core is idle. */
+-			needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++			/* Slow core of its own: keep background/utility threads on Silver; migrate Default+ onto idle Gold. */
++			if (sched_a05s_silver_pri > 0 && thread->sched_pri < sched_a05s_silver_pri) {
++				needs_smt_rebalance = false;
++			} else {
++				needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++			}
+ 		}
+ 
+ 		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
+@@ -2836,7 +2865,7 @@
+ 			ipi_type = SCHED_IPI_NONE;
+ 
+ 			processor_t sprocessor = processor->processor_secondary;
+-			if (sprocessor != NULL) {
++			if (sprocessor != NULL && !sched_slow_secondaries) {
+ 				if (sprocessor->state == PROCESSOR_RUNNING) {
+ 					if (thread_no_smt(new_thread)) {
+ 						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
+@@ -5271,8 +5300,24 @@
+ 
+ 	do {
+ 		/*
+-		 * Choose an idle processor, in pset traversal order
++		 * Choose an idle processor, in pset traversal order.
++		 * On A05s big.LITTLE (sched_slow_secondaries), prefer idle Silver A53
++		 * cores for Background/Utility/Maintenance threads (< sched_a05s_silver_pri)
++		 * so Gold A73 L1/L2 caches stay warm for backboardd/SpringBoard/UI.
++		 * Falls through to idle Gold if all Silver cores are busy.
+ 		 */
++		if (sched_slow_secondaries && sched_a05s_silver_pri > 0 &&
++		    thread->sched_pri < sched_a05s_silver_pri) {
++			uint64_t idle_bg_map = (pset->cpu_state_map[PROCESSOR_IDLE] &
++			    ~pset->primary_map &
++			    pset->recommended_bitmask);
++			assert((idle_bg_map & pset->pending_AST_URGENT_cpu_mask) == 0);
++			int bg_cpu = lsb_first(idle_bg_map);
++			if (bg_cpu >= 0) {
++				processor = processor_array[bg_cpu];
++				return processor;
++			}
++		}
+ 
+ 		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] &
+ 		    pset->primary_map &
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -2875,29 +2875,41 @@
+ 	sched_clutch_root_init(&pset->pset_clutch_root, pset);
+ }
+ 
++extern bool a05s_is_platform(void);
++
+ static void
+ sched_clutch_tunables_init(void)
+ {
+ 	/*
+-	 * Opt-in latency profile (FiiO JM21): cap Clutch per-bucket and standard timeslices
+-	 * via jm21_quantum_us=500..10000 while retaining stock QoS/EDF and RT policies.
++	 * Opt-in latency profile (FiiO JM21) + A05s per-tier quantum tuning:
++	 * cap Utility/Background buckets tightly at jm21_quantum_us (500 us) so
++	 * background daemons yield rapidly, while giving Foreground/Interactive/
++	 * Default/FixPri threads a smoother a05s_fg_quantum_us (default 2500 us
++	 * on /a05s-platform, 0 to cap all buckets uniformly) to cut scheduler
++	 * timer ticks & cache/TLB churn during Metal rendering on Gold cores.
+ 	 */
+ 	uint32_t jm21_quantum_us = 0;
+ 	if (PE_parse_boot_argn("jm21_quantum_us", &jm21_quantum_us, sizeof(jm21_quantum_us)) &&
+ 	    jm21_quantum_us >= 500 && jm21_quantum_us <= 10000) {
++		uint32_t fg_quantum_us = a05s_is_platform() ? 2500u : 0u;
++		(void)PE_parse_boot_argn("a05s_fg_quantum_us", &fg_quantum_us, sizeof(fg_quantum_us));
++		uint32_t fg_cap = (fg_quantum_us >= jm21_quantum_us && fg_quantum_us <= 10000u) ?
++		    fg_quantum_us : jm21_quantum_us;
+ 		for (unsigned int bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+-			if (sched_clutch_thread_quantum_us[bucket] > jm21_quantum_us) {
+-				sched_clutch_thread_quantum_us[bucket] = jm21_quantum_us;
++			uint32_t cap = (bucket == TH_BUCKET_SHARE_UT || bucket == TH_BUCKET_SHARE_BG) ?
++			    jm21_quantum_us : fg_cap;
++			if (sched_clutch_thread_quantum_us[bucket] > cap) {
++				sched_clutch_thread_quantum_us[bucket] = cap;
+ 			}
+ 		}
+-		if (std_quantum_us > jm21_quantum_us) {
+-			std_quantum_us = jm21_quantum_us;
++		if (std_quantum_us > fg_cap) {
++			std_quantum_us = fg_cap;
+ 		}
+ 		if (bg_quantum_us > jm21_quantum_us) {
+ 			bg_quantum_us = jm21_quantum_us;
+ 		}
+-		printf("JM21: Clutch thread quantum cap %u us, standard %u us, bg %u us\n",
+-		    jm21_quantum_us, std_quantum_us, bg_quantum_us);
++		printf("JM21: Clutch quantum fg=%u us bg=%u us (std=%u us)\n",
++		    fg_cap, bg_quantum_us, std_quantum_us);
+ 	}
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_wcel_us, sched_clutch_root_bucket_wcel);
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_warp_us, sched_clutch_root_bucket_warp);

@@ -1,0 +1,831 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -57,6 +57,7 @@
+ extern void spes_amp_init(void);       /* bsd/dev/spes_amp.c (spesamp=1) */
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern bool a05s_is_platform(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -781,10 +782,18 @@
+ 	DTEntry platform;
+ 	if (SecureDTLookupEntry(NULL, "/spes-platform", &platform) == kSuccess) {
+ 		/* Live spes FDT matches PM6125 PON and GPIO5. Opt-in test only. */
+-		int keys = 0;
++		int keys = 0, usb = 0, usbsh = 0;
+ 		(void)PE_parse_boot_argn("sweetkeys", &keys, sizeof(keys));
+ 		if (keys == 1) sweet_keys_init();
+-		printf("SPES: PMIC keys %s; USB disabled\n", keys == 1 ? "requested" : "disabled");
++		if (a05s_is_platform()) {
++			(void)PE_parse_boot_argn("sweetusb", &usb, sizeof(usb));
++			(void)PE_parse_boot_argn("sweetusbsh", &usbsh, sizeof(usbsh));
++			if (usb >= 1 || usbsh >= 1) {
++				sweet_usb_probe();
++			}
++		}
++		printf("SPES: PMIC keys %s; USB %s\n", keys == 1 ? "requested" : "disabled",
++		    usb >= 2 ? "ECM gadget" : (usb == 1 ? "probe" : (usbsh >= 1 ? "tcp-shell" : "disabled")));
+ 		spes_cpufreq_init();
+ 		spes_vib_init();
+ 		spes_amp_init();
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -22,9 +22,17 @@
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/locks.h>
++#include <kern/kalloc.h>
++#include <sys/socket.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
+ #include <sys/sockio.h>
++#include <sys/fcntl.h>
++#include <sys/dirent.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
+ #include <net/if.h>
+ #include <net/if_types.h>
+ #include <net/ethernet.h>
+@@ -35,8 +43,14 @@
+ #include <netinet/in.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern bool a05s_is_platform(void);
++extern bool spes_smmu_identity(uint32_t sid, uint32_t mask, const char *name);
++extern int spes_rpm_kvp(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t sweet_log_position(void);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++static void ud_shell_start(void);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ #define GCC_PA                  0x00100000
+@@ -62,6 +76,41 @@
+ #define QUSB2_PA                0x088e2000
+ #define QUSB2_SIZE              0x00000400
+ 
++/*
++ * Samsung Galaxy A05s (SM-A057G, SM6225 / khaje) USB 2.0/3.0 subsystem
++ * verified from live A05s DTB + Linux mainline gcc-sm6115.c / phy-qcom-qusb2.c:
++ *   GCC:      0x01400000 (0x000a0000), USB30_PRIM GDSC @ 0x1a004
++ *   DWC3:     0x04e00000 (0x0000e000), APPS SMMU SID 0x120 (stage-1 bypass)
++ *   QSCRATCH: 0x04ef8800 (0x00000400)
++ *   QUSB2:    0x01613000 (0x00000400), msm8996_regs_layout (PLL_STATUS @ 0x38 bit 5)
++ */
++#define A05S_GCC_PA             0x01400000
++#define A05S_GCC_SIZE           0x000a0000
++#define A05S_GCC_USB30_BCR      0x1a000
++#define A05S_GCC_USB30_GDSCR    0x1a004         /* bit 0: SW_COLLAPSE, bit 31: PWR_ON */
++#define A05S_GCC_MASTER_CMD     0x1a01c         /* CFG @ +4, M/N/D @ +8/+c/+10 */
++#define A05S_GCC_UTMI_CMD       0x1a034         /* CFG @ +4 */
++#define A05S_GCC_QUSB2_BCR      0x1c000
++#define A05S_DWC3_PA            0x04e00000
++#define A05S_DWC3_SIZE          0x0000e000
++#define A05S_QSCRATCH_PA        0x04ef8800
++#define A05S_QUSB2_PA           0x01613000
++#define A05S_QUSB2_SIZE         0x00000400
++#define A05S_USB_SMMU_SID       0x120u
++
++static const struct {
++	const char *name;
++	uint32_t    off;
++} a05s_usb_cbcr[] = {
++	{ "master",      0x1a010 },
++	{ "sleep",       0x1a014 },
++	{ "mock-utmi",   0x1a018 },
++	{ "cfg-noc-axi", 0x1a084 },
++	{ "sys-noc-axi", 0x1a080 },
++	{ "ahb2phy",     0x1d008 },
++	{ "clkref",      0x9f000 },
++};
++
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -70,9 +119,226 @@
+ 	return v;
+ }
+ 
++static void
++usb_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static int a05s_usb_mode;
++static int a05s_usb_shell_req;
++
++static void
++a05s_rcg_update(vm_offset_t gcc, uint32_t cmd_off, uint32_t cfg_val, bool clear_mnd)
++{
++	usb_wr(gcc, cmd_off + 4u, cfg_val);
++	if (clear_mnd) {
++		usb_wr(gcc, cmd_off + 8u, 0);
++		usb_wr(gcc, cmd_off + 12u, 0);
++		usb_wr(gcc, cmd_off + 16u, 0);
++	}
++	usb_wr(gcc, cmd_off, usb_rd(gcc, cmd_off) | 1u);
++	for (int i = 0; i < 500 && (usb_rd(gcc, cmd_off) & 1u); i++) {
++		delay(10);
++	}
++}
++
++static void
++a05s_usb_power_on(vm_offset_t gcc)
++{
++	uint32_t gdscr = usb_rd(gcc, A05S_GCC_USB30_GDSCR);
++	if (!(gdscr & (1u << 31))) {
++		usb_wr(gcc, A05S_GCC_USB30_GDSCR, gdscr & ~1u);
++		for (int i = 0; i < 500 && !(usb_rd(gcc, A05S_GCC_USB30_GDSCR) & (1u << 31)); i++) {
++			delay(100);
++		}
++		gdscr = usb_rd(gcc, A05S_GCC_USB30_GDSCR);
++		printf("A05S USB: GDSC enabled -> 0x%08x (%s)\n", gdscr,
++		    (gdscr & (1u << 31)) ? "on" : "OFF");
++	}
++	/* Configure MASTER RCG (66.67 MHz = GPLL0_OUT_AUX2 / 4.5, fallback BI_TCXO) if off */
++	if (usb_rd(gcc, a05s_usb_cbcr[0].off) & CBCR_CLK_OFF) {
++		if (usb_rd(gcc, A05S_GCC_MASTER_CMD) & (1u << 31)) {
++			a05s_rcg_update(gcc, A05S_GCC_MASTER_CMD, (2u << 8) | 8u, true);
++			if (usb_rd(gcc, A05S_GCC_MASTER_CMD) & 1u) {
++				a05s_rcg_update(gcc, A05S_GCC_MASTER_CMD, 1u, true);
++			}
++		}
++	}
++	/* Configure MOCK_UTMI RCG (19.2 MHz BI_TCXO) if off */
++	if (usb_rd(gcc, a05s_usb_cbcr[2].off) & CBCR_CLK_OFF) {
++		if (usb_rd(gcc, A05S_GCC_UTMI_CMD) & (1u << 31)) {
++			a05s_rcg_update(gcc, A05S_GCC_UTMI_CMD, 1u, false);
++		}
++	}
++	for (unsigned i = 0; i < sizeof(a05s_usb_cbcr) / sizeof(a05s_usb_cbcr[0]); i++) {
++		uint32_t v = usb_rd(gcc, a05s_usb_cbcr[i].off);
++		if (v & CBCR_CLK_OFF) {
++			usb_wr(gcc, a05s_usb_cbcr[i].off, v | 1u);
++			for (int t = 0; t < 200 && (usb_rd(gcc, a05s_usb_cbcr[i].off) & CBCR_CLK_OFF); t++) {
++				delay(50);
++			}
++		}
++	}
++}
++
++static void
++a05s_qusb2_init(vm_offset_t gcc, vm_offset_t phy)
++{
++	/* Vote PM6125 QUSB2 rails (L4 0.88V, L12 1.8V, L15 3.128V) if RPM GLINK is active */
++	int gpu = 0, rpmprobe = 0;
++	(void)PE_parse_boot_argn("spesgpu", &gpu, sizeof(gpu));
++	(void)PE_parse_boot_argn("spesrpmprobe", &rpmprobe, sizeof(rpmprobe));
++	if (gpu == 1 || rpmprobe == 1) {
++		static const struct { uint32_t id, uv; } ldo[] = {
++			{ 4u, 880000u }, { 12u, 1800000u }, { 15u, 3128000u },
++		};
++		for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
++			for (uint32_t set = 0; set <= 1u; set++) {
++				if (spes_rpm_kvp(set, 0x616F646Cu, ldo[i].id, 0x00007675u, ldo[i].uv) != 0) {
++					break;
++				}
++				(void)spes_rpm_kvp(set, 0x616F646Cu, ldo[i].id, 0x6E657773u, 1u);
++			}
++		}
++	}
++	/* Reset QUSB2 PHY via GCC_QUSB2PHY_PRIM_BCR and apply Linux sm6115_init_tbl */
++	usb_wr(gcc, A05S_GCC_QUSB2_BCR, 1u);
++	delay(150);
++	usb_wr(gcc, A05S_GCC_QUSB2_BCR, 0u);
++	delay(50);
++
++	usb_wr(phy, 0xb4, usb_rd(phy, 0xb4) | 0x23u);   /* CLAMP_N_EN | FREEZIO_N | POWER_DOWN */
++	uint32_t pll_test = usb_rd(phy, 0x04);
++	static const struct { uint32_t off, val; } tbl[] = {
++		{ 0x80, 0xf8 }, { 0x84, 0x53 }, { 0x88, 0x81 }, { 0x8c, 0x17 },
++		{ 0x08, 0x30 }, { 0x0c, 0x79 }, { 0x10, 0x21 }, { 0x9c, 0x14 },
++		{ 0x1c, 0x9f }, { 0x18, 0x00 },
++	};
++	for (unsigned i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
++		usb_wr(phy, tbl[i].off, tbl[i].val);
++	}
++	usb_wr(phy, 0xb4, usb_rd(phy, 0xb4) & ~1u);     /* clear POWER_DOWN */
++	delay(200);
++	usb_wr(phy, 0x04, pll_test | (1u << 7));        /* CLK_REF_SEL single-ended XO */
++	(void)usb_rd(phy, 0x04);
++	delay(200);
++	uint32_t st = usb_rd(phy, 0x38);
++	printf("A05S USB: QUSB2 cold-init PLL_STATUS 0x%08x (%s)\n", st,
++	    (st & (1u << 5)) ? "LOCKED" : "not locked");
++}
++
++static void
++a05s_usb_init_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	int enabled = a05s_usb_mode;
++	if (enabled <= 0) {
++		if (a05s_usb_shell_req > 0) {
++			ud_shell_start();
++		}
++		thread_terminate(current_thread());
++		return;
++	}
++	vm_offset_t gcc = ml_io_map(A05S_GCC_PA, A05S_GCC_SIZE);
++	if (gcc == 0) {
++		printf("A05S USB: GCC map failed\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	uint32_t gdscr = usb_rd(gcc, A05S_GCC_USB30_GDSCR);
++	uint32_t cbcr[sizeof(a05s_usb_cbcr) / sizeof(a05s_usb_cbcr[0])];
++	printf("A05S USB: init GDSC 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
++	for (unsigned i = 0; i < sizeof(a05s_usb_cbcr) / sizeof(a05s_usb_cbcr[0]); i++) {
++		cbcr[i] = usb_rd(gcc, a05s_usb_cbcr[i].off);
++		printf("A05S USB: clk %-12s CBCR 0x%08x (%s)\n", a05s_usb_cbcr[i].name, cbcr[i],
++		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
++	}
++	if (enabled >= 2) {
++		a05s_usb_power_on(gcc);
++		gdscr = usb_rd(gcc, A05S_GCC_USB30_GDSCR);
++		for (unsigned i = 0; i < sizeof(a05s_usb_cbcr) / sizeof(a05s_usb_cbcr[0]); i++) {
++			cbcr[i] = usb_rd(gcc, a05s_usb_cbcr[i].off);
++		}
++	}
++	if (!(cbcr[5] & CBCR_CLK_OFF)) {
++		vm_offset_t phy = ml_io_map(A05S_QUSB2_PA, A05S_QUSB2_SIZE);
++		if (phy != 0) {
++			uint32_t st = usb_rd(phy, 0x38);
++			printf("A05S USB: QUSB2 PLL_STATUS 0x%08x PWR_DOWN 0x%08x TUNE1 0x%08x PLL_TEST 0x%08x\n",
++			    st, usb_rd(phy, 0xb4), usb_rd(phy, 0x80), usb_rd(phy, 0x04));
++			if (enabled >= 2 && !(st & (1u << 5))) {
++				a05s_qusb2_init(gcc, phy);
++			}
++		}
++	}
++	bool clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++	if (!clocks_on) {
++		printf("A05S USB: controller unpowered or unclocked; DWC3 not read\n");
++		if (a05s_usb_shell_req > 0) {
++			ud_shell_start();
++		}
++		thread_terminate(current_thread());
++		return;
++	}
++	if (enabled >= 2) {
++		(void)spes_smmu_identity(A05S_USB_SMMU_SID, 0x0u, "USB");
++		/* Select UTMI pipe clock in QSCRATCH GENERAL_CFG so DCTL_CSFTRST never stalls on USB3 QMP PHY */
++		vm_offset_t qs = ml_io_map(A05S_QSCRATCH_PA, 0x400);
++		if (qs != 0) {
++			uint32_t gcfg = usb_rd(qs, 0x08);
++			if (!(gcfg & 1u)) {
++				usb_wr(qs, 0x08, gcfg | (1u << 8));
++				delay(100);
++				gcfg |= (1u << 0) | (1u << 3);
++				usb_wr(qs, 0x08, gcfg | (1u << 8));
++				delay(100);
++				usb_wr(qs, 0x08, gcfg & ~(1u << 8));
++				printf("A05S USB: QSCRATCH GENERAL_CFG -> 0x%08x (UTMI pipe)\n", usb_rd(qs, 0x08));
++			}
++		}
++	}
++	vm_offset_t dwc = ml_io_map(A05S_DWC3_PA, A05S_DWC3_SIZE);
++	if (dwc == 0) {
++		printf("A05S USB: DWC3 map failed\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	printf("A05S USB: DWC3 GSNPSID 0x%08x GCTL 0x%08x GSTS 0x%08x GUSB2PHYCFG 0x%08x\n",
++	    usb_rd(dwc, 0xc120), usb_rd(dwc, 0xc110), usb_rd(dwc, 0xc118), usb_rd(dwc, 0xc200));
++	printf("A05S USB: DWC3 DCFG 0x%08x DCTL 0x%08x DEVTEN 0x%08x DSTS 0x%08x DALEPENA 0x%08x\n",
++	    usb_rd(dwc, 0xc700), usb_rd(dwc, 0xc704), usb_rd(dwc, 0xc708), usb_rd(dwc, 0xc70c),
++	    usb_rd(dwc, 0xc720));
++	if (enabled >= 2) {
++		/* Force Device mode (PRTCAPDIR=2) and disable HS/SS PHY suspend quirks (sm6115.dtsi) */
++		uint32_t gctl = usb_rd(dwc, 0xc110);
++		gctl = (gctl & ~(3u << 12)) | (2u << 12);
++		usb_wr(dwc, 0xc110, gctl);
++		usb_wr(dwc, 0xc200, usb_rd(dwc, 0xc200) & ~((1u << 6) | (1u << 8)));
++		usb_wr(dwc, 0xc2c0, usb_rd(dwc, 0xc2c0) & ~(1u << 17));
++		sweet_usb_gadget_start(dwc);
++	}
++	thread_terminate(current_thread());
++}
++
+ void
+ sweet_usb_probe(void)
+ {
++	if (a05s_is_platform()) {
++		int enabled = 0, usbsh = 0;
++		(void)PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++		(void)PE_parse_boot_argn("sweetusbsh", &usbsh, sizeof(usbsh));
++		if (enabled <= 0 && usbsh <= 0) {
++			return;
++		}
++		a05s_usb_mode = enabled;
++		a05s_usb_shell_req = usbsh;
++		thread_t th = THREAD_NULL;
++		if (kernel_thread_start(a05s_usb_init_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++		return;
++	}
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+@@ -675,6 +941,22 @@
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
++			dwc_wr(DALEPENA, 0x3);
++			if (ud.lock != NULL) {
++				lck_mtx_lock(ud.lock);
++				while (ud.txq_count > 0) {
++					mbuf_freem(ud.txq[ud.txq_head]);
++					ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++					ud.txq_count--;
++				}
++				ud.tx_busy = false;
++				lck_mtx_unlock(ud.lock);
++			}
++			ud.configured = false;
++			ud.data_alt = 0;
++			if (ud.state != EP0_SETUP) {
++				ud_start_setup();
++			}
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
+@@ -744,8 +1026,11 @@
+ {
+ 	uint32_t ticks = 0;
+ 	for (;;) {
+-		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+-		if (count) {
++		for (unsigned burst = 0; burst < 16; burst++) {
++			uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
++			if (!count) {
++				break;
++			}
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+ 			for (uint32_t done = 0; done < count; done += 4) {
+ 				uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
+@@ -771,8 +1056,6 @@
+  * so the boot is included. Nothing here may print (it would feed itself).
+  * Boot-arg sweetusblog=0 disables it.
+  */
+-extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+-extern uint64_t sweet_log_position(void);
+ 
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -812,6 +1095,426 @@
+ 	}
+ }
+ 
++/*
++ * Lightweight built-in kernel TCP debug console on 0.0.0.0:2323 (accessible over
++ * USB Ethernet 192.168.7.2:2323 and Wi-Fi en0:2323 with zero USERDATA changes).
++ * Enabled by default with sweetusb=2 on /a05s-platform (sweetusbsh=0 disables).
++ */
++static bool ud_shell_started;
++
++static errno_t
++ud_shell_send(socket_t so, const char *buf, size_t len)
++{
++	size_t off = 0;
++	while (off < len) {
++		size_t chunk = len - off;
++		if (chunk > 4096) {
++			chunk = 4096;
++		}
++		struct iovec iov = { .iov_base = (void *)(uintptr_t)(buf + off), .iov_len = chunk };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		size_t sent = 0;
++		errno_t err = sock_send(so, &msg, 0, &sent);
++		if (err != 0 || sent == 0) {
++			return err != 0 ? err : EPIPE;
++		}
++		off += sent;
++	}
++	return 0;
++}
++
++static errno_t
++ud_shell_puts(socket_t so, const char *s)
++{
++	return ud_shell_send(so, s, strlen(s));
++}
++
++static int
++ud_shell_getline(socket_t so, char *line, size_t max)
++{
++	size_t pos = 0;
++	for (;;) {
++		char ch = 0;
++		struct iovec iov = { .iov_base = &ch, .iov_len = 1 };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		size_t got = 0;
++		errno_t err = sock_receive(so, &msg, 0, &got);
++		if (err != 0 || got == 0) {
++			return -1;
++		}
++		if (ch == '\r') {
++			continue;
++		}
++		if (ch == '\n') {
++			break;
++		}
++		if (pos + 1 < max) {
++			line[pos++] = ch;
++		}
++	}
++	while (pos > 0 && (line[pos - 1] == ' ' || line[pos - 1] == '\t')) {
++		pos--;
++	}
++	line[pos] = '\0';
++	return (int)pos;
++}
++
++static uint32_t
++ud_parse_u32(const char *s, uint32_t defv)
++{
++	if (s == NULL || *s == '\0') {
++		return defv;
++	}
++	uint32_t v = 0;
++	bool any = false;
++	while (*s >= '0' && *s <= '9') {
++		v = v * 10u + (uint32_t)(*s - '0');
++		any = true;
++		s++;
++	}
++	return any ? v : defv;
++}
++
++struct ud_ps_ctx {
++	char  *buf;
++	size_t len;
++	size_t cap;
++};
++
++static int
++ud_ps_cb(proc_t p, void *arg)
++{
++	struct ud_ps_ctx *c = (struct ud_ps_ctx *)arg;
++	if (c->len + 80 >= c->cap) {
++		return PROC_RETURNED_DONE;
++	}
++	int n = snprintf(c->buf + c->len, c->cap - c->len, "%5d %5d %s\n",
++	    proc_pid(p), proc_ppid(p), p->p_comm);
++	if (n > 0 && (size_t)n < c->cap - c->len) {
++		c->len += (size_t)n;
++	}
++	return PROC_RETURNED;
++}
++
++static void
++ud_shell_cmd_ps(socket_t so)
++{
++	const size_t cap = 16384;
++	char *buf = kalloc_data(cap, Z_WAITOK);
++	if (buf == NULL) {
++		(void)ud_shell_puts(so, "ERR: out of memory\n");
++		return;
++	}
++	struct ud_ps_ctx ctx = { .buf = buf, .len = 0, .cap = cap };
++	int hdr = snprintf(buf, cap, "  PID  PPID NAME\n");
++	if (hdr > 0) {
++		ctx.len = (size_t)hdr;
++	}
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, ud_ps_cb, &ctx, NULL, NULL);
++	(void)ud_shell_send(so, ctx.buf, ctx.len);
++	kfree_data(buf, cap);
++}
++
++static void
++ud_shell_cmd_ls(socket_t so, const char *path)
++{
++	if (path == NULL || *path == '\0') {
++		path = "/";
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t dvp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &dvp, ctx);
++	if (err != 0) {
++		char msg[128];
++		snprintf(msg, sizeof(msg), "ERR: open %s failed (%d)\n", path, err);
++		(void)ud_shell_puts(so, msg);
++		return;
++	}
++	if (!vnode_isdir(dvp)) {
++		vnode_close(dvp, FREAD, ctx);
++		(void)ud_shell_puts(so, "ERR: not a directory\n");
++		return;
++	}
++	const size_t bufsize = 4096;
++	char *buf = kalloc_data(bufsize, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(dvp, FREAD, ctx);
++		(void)ud_shell_puts(so, "ERR: out of memory\n");
++		return;
++	}
++	off_t off = 0;
++	for (unsigned iter = 0; iter < 128; iter++) {
++		UIO_STACKBUF(uio_buf, 1);
++		uio_t auio = uio_createwithbuffer(1, off, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, CAST_USER_ADDR_T(buf), bufsize);
++		int eofflag = 0, numdirent = 0;
++		err = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx);
++		user_ssize_t resid = uio_resid(auio);
++		size_t bytes = (resid >= 0 && (size_t)resid <= bufsize) ? bufsize - (size_t)resid : 0;
++		off = uio_offset(auio);
++		if (err != 0 || bytes == 0) {
++			break;
++		}
++		char *p = buf;
++		while (p + offsetof(struct dirent, d_name) <= buf + bytes) {
++			struct dirent *dep = (struct dirent *)(void *)p;
++			if (dep->d_reclen == 0 || p + dep->d_reclen > buf + bytes) {
++				break;
++			}
++			size_t nlen = dep->d_namlen;
++			if (dep->d_ino != 0 && nlen > 0 && offsetof(struct dirent, d_name) + nlen <= dep->d_reclen) {
++				char line[300];
++				size_t clen = nlen < 255 ? nlen : 255;
++				memcpy(line, dep->d_name, clen);
++				if (dep->d_type == DT_DIR) {
++					line[clen++] = '/';
++				}
++				line[clen++] = '\n';
++				if (ud_shell_send(so, line, clen) != 0) {
++					eofflag = 1;
++					break;
++				}
++			}
++			p += dep->d_reclen;
++		}
++		if (eofflag) {
++			break;
++		}
++	}
++	kfree_data(buf, bufsize);
++	vnode_close(dvp, FREAD, ctx);
++}
++
++static void
++ud_shell_cmd_cat(socket_t so, const char *arg)
++{
++	if (arg == NULL || *arg == '\0') {
++		(void)ud_shell_puts(so, "usage: cat /path [max_bytes]\n");
++		return;
++	}
++	char path[256];
++	size_t i = 0;
++	while (arg[i] != '\0' && arg[i] != ' ' && i + 1 < sizeof(path)) {
++		path[i] = arg[i];
++		i++;
++	}
++	path[i] = '\0';
++	const char *rest = arg + i;
++	while (*rest == ' ') {
++		rest++;
++	}
++	uint32_t max_bytes = ud_parse_u32(rest, 131072u);
++	if (max_bytes > 1048576u) {
++		max_bytes = 1048576u;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		char msg[128];
++		snprintf(msg, sizeof(msg), "ERR: open %s failed (%d)\n", path, err);
++		(void)ud_shell_puts(so, msg);
++		return;
++	}
++	if (vnode_isdir(vp)) {
++		vnode_close(vp, FREAD, ctx);
++		(void)ud_shell_puts(so, "ERR: path is a directory (use ls)\n");
++		return;
++	}
++	const size_t chunk = 4096;
++	char *buf = kalloc_data(chunk, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(vp, FREAD, ctx);
++		(void)ud_shell_puts(so, "ERR: out of memory\n");
++		return;
++	}
++	off_t off = 0;
++	uint32_t total = 0;
++	while (total < max_bytes) {
++		size_t want = max_bytes - total;
++		if (want > chunk) {
++			want = chunk;
++		}
++		int resid = 0;
++		err = vn_rdwr(UIO_READ, vp, buf, (int)want, off, UIO_SYSSPACE, IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		size_t got = (resid >= 0 && (size_t)resid <= want) ? want - (size_t)resid : 0;
++		if (err != 0 || got == 0) {
++			break;
++		}
++		if (ud_shell_send(so, buf, got) != 0) {
++			break;
++		}
++		off += (off_t)got;
++		total += (uint32_t)got;
++	}
++	kfree_data(buf, chunk);
++	vnode_close(vp, FREAD, ctx);
++}
++
++static void
++ud_shell_cmd_log(socket_t so, uint32_t bytes, bool follow)
++{
++	if (bytes == 0) {
++		bytes = 32768u;
++	}
++	if (bytes > 262144u) {
++		bytes = 262144u;
++	}
++	char *buf = kalloc_data(4096, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	uint64_t end = sweet_log_position();
++	uint64_t pos = end > bytes ? end - bytes : 0;
++	for (;;) {
++		uint32_t n;
++		while ((n = sweet_log_copy(&pos, buf, 4096)) > 0) {
++			if (ud_shell_send(so, buf, n) != 0) {
++				kfree_data(buf, 4096);
++				return;
++			}
++			if (!follow && pos >= end) {
++				break;
++			}
++		}
++		if (!follow) {
++			break;
++		}
++		ud_sleep_ms(100);
++	}
++	kfree_data(buf, 4096);
++}
++
++static void
++ud_shell_serve(socket_t cl)
++{
++	char line[320];
++	(void)ud_shell_puts(cl, "A05s XNU Debug Console (ue0/en0 :2323) -- type 'help'\n");
++	for (;;) {
++		if (ud_shell_puts(cl, "a05s# ") != 0) {
++			break;
++		}
++		int n = ud_shell_getline(cl, line, sizeof(line));
++		if (n < 0) {
++			break;
++		}
++		char *cmd = line;
++		while (*cmd == ' ' || *cmd == '\t') {
++			cmd++;
++		}
++		if (*cmd == '\0') {
++			continue;
++		}
++		if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) {
++			break;
++		} else if (strcmp(cmd, "help") == 0) {
++			(void)ud_shell_puts(cl,
++			    "Commands:\n"
++			    "  log [bytes]     dump last N bytes of kernel/console log (default 32768)\n"
++			    "  tail            stream live kernel/console log until disconnect\n"
++			    "  ps              list running iOS processes\n"
++			    "  ls [path]       list directory (e.g. /private/var/mobile/Library/Logs/CrashReporter)\n"
++			    "  cat path [max]  read file from iOS rootfs (default 131072 bytes)\n"
++			    "  stat            show USB/net/CPU/log stats\n"
++			    "  reboot          clean warm reboot\n"
++			    "  quit            close connection\n");
++		} else if (strcmp(cmd, "ps") == 0) {
++			ud_shell_cmd_ps(cl);
++		} else if (strcmp(cmd, "stat") == 0) {
++			char out[256];
++			snprintf(out, sizeof(out),
++			    "ue0=192.168.7.2 configured=%u rx=%llu tx=%llu log_bytes=%llu max_cpus=%d\n",
++			    (unsigned)ud.configured, ud.rx_frames, ud.tx_frames,
++			    (unsigned long long)sweet_log_position(), ml_get_max_cpus());
++			(void)ud_shell_puts(cl, out);
++		} else if (strcmp(cmd, "tail") == 0) {
++			ud_shell_cmd_log(cl, 4096u, true);
++			break;
++		} else if (strcmp(cmd, "log") == 0) {
++			ud_shell_cmd_log(cl, 32768u, false);
++		} else if (strncmp(cmd, "log ", 4) == 0) {
++			ud_shell_cmd_log(cl, ud_parse_u32(cmd + 4, 32768u), false);
++		} else if (strcmp(cmd, "ls") == 0) {
++			ud_shell_cmd_ls(cl, "/");
++		} else if (strncmp(cmd, "ls ", 3) == 0) {
++			const char *p = cmd + 3;
++			while (*p == ' ') {
++				p++;
++			}
++			ud_shell_cmd_ls(cl, p);
++		} else if (strncmp(cmd, "cat ", 4) == 0) {
++			const char *p = cmd + 4;
++			while (*p == ' ') {
++				p++;
++			}
++			ud_shell_cmd_cat(cl, p);
++		} else if (strcmp(cmd, "reboot") == 0) {
++			(void)ud_shell_puts(cl, "rebooting...\n");
++			ud_sleep_ms(200);
++			PEHaltRestart(kPERestartCPU);
++			break;
++		} else {
++			(void)ud_shell_puts(cl, "unknown command (type 'help')\n");
++		}
++	}
++}
++
++static void
++ud_shell_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	socket_t ls = NULL;
++	struct sockaddr_in sa;
++	bzero(&sa, sizeof(sa));
++	sa.sin_len = sizeof(sa);
++	sa.sin_family = AF_INET;
++	sa.sin_port = htons(2323);
++	sa.sin_addr.s_addr = htonl(INADDR_ANY);
++
++	for (;;) {
++		if (sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &ls) == 0) {
++			int one = 1;
++			(void)sock_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, (int)sizeof(one));
++			if (sock_bind(ls, (const struct sockaddr *)&sa) == 0 &&
++			    sock_listen(ls, 2) == 0) {
++				break;
++			}
++			sock_close(ls);
++			ls = NULL;
++		}
++		ud_sleep_ms(500);
++	}
++	printf("A05S USB: debug console listening on TCP :2323 (ue0 192.168.7.2 & Wi-Fi)\n");
++	for (;;) {
++		socket_t cl = NULL;
++		if (sock_accept(ls, NULL, 0, 0, NULL, NULL, &cl) == 0 && cl != NULL) {
++			ud_shell_serve(cl);
++			sock_close(cl);
++		} else {
++			ud_sleep_ms(100);
++		}
++	}
++}
++
++static void
++ud_shell_start(void)
++{
++	if (ud_shell_started) {
++		return;
++	}
++	ud_shell_started = true;
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(ud_shell_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+@@ -866,7 +1569,8 @@
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+-	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++	vm_offset_t qs_pa = a05s_is_platform() ? A05S_QSCRATCH_PA : QSCRATCH_PA;
++	vm_offset_t qs = ml_io_map(qs_pa, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
+@@ -891,5 +1595,10 @@
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	int shell_en = a05s_is_platform() ? 1 : 0;
++	PE_parse_boot_argn("sweetusbsh", &shell_en, sizeof(shell_en));
++	if (shell_en) {
++		ud_shell_start();
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
