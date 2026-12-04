@@ -33,11 +33,18 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -22,9 +22,17 @@
+@@ -13,6 +13,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -22,9 +23,17 @@
  #include <vm/vm_kern.h>
  #include <pexpert/pexpert.h>
  #include <kern/locks.h>
-+#include <kern/kalloc.h>
 +#include <sys/socket.h>
  #include <sys/kpi_mbuf.h>
  #include <sys/kpi_socket.h>
@@ -48,13 +55,15 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +#include <sys/vnode.h>
 +#include <sys/proc.h>
 +#include <sys/proc_internal.h>
++#include <sys/reboot.h>
  #include <net/if.h>
  #include <net/if_types.h>
  #include <net/ethernet.h>
-@@ -35,8 +43,14 @@
+@@ -35,8 +44,15 @@
  #include <netinet/in.h>
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
 +extern bool a05s_is_platform(void);
 +extern bool spes_smmu_identity(uint32_t sid, uint32_t mask, const char *name);
 +extern int spes_rpm_kvp(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
@@ -66,7 +75,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  
  #define GCC_PA                  0x00100000
-@@ -62,6 +76,41 @@
+@@ -62,6 +78,41 @@
  #define QUSB2_PA                0x088e2000
  #define QUSB2_SIZE              0x00000400
  
@@ -108,7 +117,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  static uint32_t
  usb_rd(vm_offset_t base, uint32_t off)
  {
-@@ -70,9 +119,226 @@
+@@ -70,9 +121,226 @@
  	return v;
  }
  
@@ -335,7 +344,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	int enabled = 1;
  	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
  	bool clocks_on = true;
-@@ -675,6 +941,22 @@
+@@ -675,6 +943,22 @@
  		uint32_t type = (ev >> 8) & 0xf;
  		if (type == 1) {        /* USB reset */
  			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
@@ -358,7 +367,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  			printf("SWEET USB: bus reset\n");
  		} else if (type == 2) { /* connect done */
  			uint32_t speed = dwc_rd(DSTS) & 7;
-@@ -744,8 +1026,11 @@
+@@ -744,8 +1028,11 @@
  {
  	uint32_t ticks = 0;
  	for (;;) {
@@ -372,7 +381,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  			ud_sync(UD_EVT, UD_EVT_SIZE);
  			for (uint32_t done = 0; done < count; done += 4) {
  				uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
-@@ -771,8 +1056,6 @@
+@@ -771,8 +1058,6 @@
   * so the boot is included. Nothing here may print (it would feed itself).
   * Boot-arg sweetusblog=0 disables it.
   */
@@ -381,7 +390,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  
  static void
  ud_log_thread(void *arg __unused, wait_result_t wr __unused)
-@@ -812,6 +1095,426 @@
+@@ -812,6 +1097,412 @@
  	}
  }
  
@@ -391,6 +400,8 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 + * Enabled by default with sweetusb=2 on /a05s-platform (sweetusbsh=0 disables).
 + */
 +static bool ud_shell_started;
++/* Single-client sequential debug console buffer (avoids dynamic allocs under OOM). */
++static char ud_shell_buf[16384];
 +
 +static errno_t
 +ud_shell_send(socket_t so, const char *buf, size_t len)
@@ -485,7 +496,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		return PROC_RETURNED_DONE;
 +	}
 +	int n = snprintf(c->buf + c->len, c->cap - c->len, "%5d %5d %s\n",
-+	    proc_pid(p), proc_ppid(p), p->p_comm);
++	    proc_pid(p), proc_ppid(p), proc_best_name(p));
 +	if (n > 0 && (size_t)n < c->cap - c->len) {
 +		c->len += (size_t)n;
 +	}
@@ -495,20 +506,14 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +static void
 +ud_shell_cmd_ps(socket_t so)
 +{
-+	const size_t cap = 16384;
-+	char *buf = kalloc_data(cap, Z_WAITOK);
-+	if (buf == NULL) {
-+		(void)ud_shell_puts(so, "ERR: out of memory\n");
-+		return;
-+	}
-+	struct ud_ps_ctx ctx = { .buf = buf, .len = 0, .cap = cap };
-+	int hdr = snprintf(buf, cap, "  PID  PPID NAME\n");
++	const size_t cap = sizeof(ud_shell_buf);
++	struct ud_ps_ctx ctx = { .buf = ud_shell_buf, .len = 0, .cap = cap };
++	int hdr = snprintf(ud_shell_buf, cap, "  PID  PPID NAME\n");
 +	if (hdr > 0) {
 +		ctx.len = (size_t)hdr;
 +	}
 +	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, ud_ps_cb, &ctx, NULL, NULL);
 +	(void)ud_shell_send(so, ctx.buf, ctx.len);
-+	kfree_data(buf, cap);
 +}
 +
 +static void
@@ -532,37 +537,39 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		return;
 +	}
 +	const size_t bufsize = 4096;
-+	char *buf = kalloc_data(bufsize, Z_WAITOK);
-+	if (buf == NULL) {
-+		vnode_close(dvp, FREAD, ctx);
-+		(void)ud_shell_puts(so, "ERR: out of memory\n");
-+		return;
-+	}
++	const size_t hdr_sz = __builtin_offsetof(struct dirent, d_name);
 +	off_t off = 0;
 +	for (unsigned iter = 0; iter < 128; iter++) {
-+		UIO_STACKBUF(uio_buf, 1);
-+		uio_t auio = uio_createwithbuffer(1, off, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
-+		uio_addiov(auio, CAST_USER_ADDR_T(buf), bufsize);
++		uio_t auio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			break;
++		}
++		if (uio_addiov(auio, (user_addr_t)(uintptr_t)ud_shell_buf, bufsize) != 0) {
++			uio_free(auio);
++			break;
++		}
 +		int eofflag = 0, numdirent = 0;
 +		err = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx);
 +		user_ssize_t resid = uio_resid(auio);
 +		size_t bytes = (resid >= 0 && (size_t)resid <= bufsize) ? bufsize - (size_t)resid : 0;
 +		off = uio_offset(auio);
++		uio_free(auio);
 +		if (err != 0 || bytes == 0) {
 +			break;
 +		}
-+		char *p = buf;
-+		while (p + offsetof(struct dirent, d_name) <= buf + bytes) {
-+			struct dirent *dep = (struct dirent *)(void *)p;
-+			if (dep->d_reclen == 0 || p + dep->d_reclen > buf + bytes) {
++		char *p = ud_shell_buf;
++		while (p + hdr_sz <= ud_shell_buf + bytes) {
++			struct dirent de;
++			memcpy(&de, p, hdr_sz);
++			if (de.d_reclen == 0 || p + de.d_reclen > ud_shell_buf + bytes) {
 +				break;
 +			}
-+			size_t nlen = dep->d_namlen;
-+			if (dep->d_ino != 0 && nlen > 0 && offsetof(struct dirent, d_name) + nlen <= dep->d_reclen) {
++			size_t nlen = de.d_namlen;
++			if (de.d_ino != 0 && nlen > 0 && hdr_sz + nlen <= de.d_reclen) {
 +				char line[300];
 +				size_t clen = nlen < 255 ? nlen : 255;
-+				memcpy(line, dep->d_name, clen);
-+				if (dep->d_type == DT_DIR) {
++				memcpy(line, p + hdr_sz, clen);
++				if (de.d_type == DT_DIR) {
 +					line[clen++] = '/';
 +				}
 +				line[clen++] = '\n';
@@ -571,13 +578,12 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +					break;
 +				}
 +			}
-+			p += dep->d_reclen;
++			p += de.d_reclen;
 +		}
 +		if (eofflag) {
 +			break;
 +		}
 +	}
-+	kfree_data(buf, bufsize);
 +	vnode_close(dvp, FREAD, ctx);
 +}
 +
@@ -618,12 +624,6 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		return;
 +	}
 +	const size_t chunk = 4096;
-+	char *buf = kalloc_data(chunk, Z_WAITOK);
-+	if (buf == NULL) {
-+		vnode_close(vp, FREAD, ctx);
-+		(void)ud_shell_puts(so, "ERR: out of memory\n");
-+		return;
-+	}
 +	off_t off = 0;
 +	uint32_t total = 0;
 +	while (total < max_bytes) {
@@ -632,19 +632,18 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +			want = chunk;
 +		}
 +		int resid = 0;
-+		err = vn_rdwr(UIO_READ, vp, buf, (int)want, off, UIO_SYSSPACE, IO_UNIT,
++		err = vn_rdwr(UIO_READ, vp, ud_shell_buf, (int)want, off, UIO_SYSSPACE, IO_UNIT,
 +		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 +		size_t got = (resid >= 0 && (size_t)resid <= want) ? want - (size_t)resid : 0;
 +		if (err != 0 || got == 0) {
 +			break;
 +		}
-+		if (ud_shell_send(so, buf, got) != 0) {
++		if (ud_shell_send(so, ud_shell_buf, got) != 0) {
 +			break;
 +		}
 +		off += (off_t)got;
 +		total += (uint32_t)got;
 +	}
-+	kfree_data(buf, chunk);
 +	vnode_close(vp, FREAD, ctx);
 +}
 +
@@ -657,20 +656,15 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +	if (bytes > 262144u) {
 +		bytes = 262144u;
 +	}
-+	char *buf = kalloc_data(4096, Z_WAITOK);
-+	if (buf == NULL) {
-+		return;
-+	}
-+	uint64_t end = sweet_log_position();
-+	uint64_t pos = end > bytes ? end - bytes : 0;
++	uint64_t end_pos = sweet_log_position();
++	uint64_t pos = end_pos > bytes ? end_pos - bytes : 0;
 +	for (;;) {
 +		uint32_t n;
-+		while ((n = sweet_log_copy(&pos, buf, 4096)) > 0) {
-+			if (ud_shell_send(so, buf, n) != 0) {
-+				kfree_data(buf, 4096);
++		while ((n = sweet_log_copy(&pos, ud_shell_buf, 4096)) > 0) {
++			if (ud_shell_send(so, ud_shell_buf, n) != 0) {
 +				return;
 +			}
-+			if (!follow && pos >= end) {
++			if (!follow && pos >= end_pos) {
 +				break;
 +			}
 +		}
@@ -679,7 +673,6 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		}
 +		ud_sleep_ms(100);
 +	}
-+	kfree_data(buf, 4096);
 +}
 +
 +static void
@@ -720,9 +713,9 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		} else if (strcmp(cmd, "stat") == 0) {
 +			char out[256];
 +			snprintf(out, sizeof(out),
-+			    "ue0=192.168.7.2 configured=%u rx=%llu tx=%llu log_bytes=%llu max_cpus=%d\n",
++			    "ue0=192.168.7.2 configured=%u rx=%llu tx=%llu log_bytes=%llu cpus=%u\n",
 +			    (unsigned)ud.configured, ud.rx_frames, ud.tx_frames,
-+			    (unsigned long long)sweet_log_position(), ml_get_max_cpus());
++			    (unsigned long long)sweet_log_position(), ml_get_cpu_count());
 +			(void)ud_shell_puts(cl, out);
 +		} else if (strcmp(cmd, "tail") == 0) {
 +			ud_shell_cmd_log(cl, 4096u, true);
@@ -748,7 +741,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		} else if (strcmp(cmd, "reboot") == 0) {
 +			(void)ud_shell_puts(cl, "rebooting...\n");
 +			ud_sleep_ms(200);
-+			PEHaltRestart(kPERestartCPU);
++			(void)reboot_kernel(RB_AUTOBOOT, NULL);
 +			break;
 +		} else {
 +			(void)ud_shell_puts(cl, "unknown command (type 'help')\n");
@@ -771,7 +764,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +		if (sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &ls) == 0) {
 +			int one = 1;
 +			(void)sock_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, (int)sizeof(one));
-+			if (sock_bind(ls, (const struct sockaddr *)&sa) == 0 &&
++			if (sock_bind(ls, (const struct sockaddr *)(const void *)&sa) == 0 &&
 +			    sock_listen(ls, 2) == 0) {
 +				break;
 +			}
@@ -783,7 +776,9 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 +	printf("A05S USB: debug console listening on TCP :2323 (ue0 192.168.7.2 & Wi-Fi)\n");
 +	for (;;) {
 +		socket_t cl = NULL;
-+		if (sock_accept(ls, NULL, 0, 0, NULL, NULL, &cl) == 0 && cl != NULL) {
++		struct sockaddr_in peer;
++		bzero(&peer, sizeof(peer));
++		if (sock_accept(ls, (struct sockaddr *)(void *)&peer, (int)sizeof(peer), 0, NULL, NULL, &cl) == 0 && cl != NULL) {
 +			ud_shell_serve(cl);
 +			sock_close(cl);
 +		} else {
@@ -808,7 +803,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  static void
  sweet_usb_gadget_start(vm_offset_t dwc)
  {
-@@ -866,7 +1569,8 @@
+@@ -866,7 +1557,8 @@
  	dwc_wr(DALEPENA, 0x3);
  	ud_start_setup();
  
@@ -818,7 +813,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	if (qs != 0) {
  		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
  		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
-@@ -891,5 +1595,10 @@
+@@ -891,5 +1583,10 @@
  	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
